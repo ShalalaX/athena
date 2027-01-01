@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Clean modern midnight slate background gradient -->
+    <linearGradient id="bg" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#171C30"/>
+      <stop offset="100%" stop-color="#0B0E18"/>
+    </linearGradient>
+
+    <!-- Crisp architectural silver-white fill for the owl/shield mark -->
+    <linearGradient id="ivory" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#D8DFEE"/>
+    </linearGradient>
+
+    <!-- Flat warm gold for Athena's eyes & crest accent -->
+    <linearGradient id="gold" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFD166"/>
+      <stop offset="100%" stop-color="#F29F3D"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Full bleed icon canvas (Android adaptive mask crops safely inside 66% center) -->
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+
+  <!-- Subtle architectural geometry halo -->
+  <circle cx="512" cy="512" r="350" fill="none" stroke="#FFFFFF" stroke-opacity="0.045" stroke-width="2"/>
+  <circle cx="512" cy="512" r="275" fill="none" stroke="#F5B841" stroke-opacity="0.07" stroke-width="1.5"/>
+
+  <!-- Centered Athena Owl Emblem (fits comfortably within 60% adaptive safe zone) -->
+  <g transform="translate(512, 518)">
+    <!-- Minimalist Greek crest / crown chevron accent above brow -->
+    <path d="M 0 -248 L 52 -184 L 0 -158 L -52 -184 Z" fill="url(#gold)"/>
+
+    <!-- Left & Right geometric shield/owl face cheeks + sweeping ear tufts -->
+    <path d="
+      M -212 -162
+      L -64 -92
+      L 0 -126
+      L 64 -92
+      L 212 -162
+      L 178 -44
+      C 194 42, 162 140, 88 198
+      L 0 250
+      L -88 198
+      C -162 140, -194 42, -178 -44
+      Z
+    " fill="url(#ivory)"/>
+
+    <!-- Clean dark facial mask cavity (creates crisp geometric owl face) -->
+    <path d="
+      M -140 -66
+      L 0 -18
+      L 140 -66
+      C 150 26, 120 108, 62 152
+      L 0 188
+      L -62 152
+      C -120 108, -150 26, -140 -66
+      Z
+    " fill="#0E1220"/>
+
+    <!-- Minimalist symmetrical eye rings (warm flat gold) -->
+    <circle cx="-68" cy="18" r="46" fill="url(#gold)"/>
+    <circle cx="68" cy="18" r="46" fill="url(#gold)"/>
+
+    <!-- Crisp geometric pupils -->
+    <circle cx="-68" cy="18" r="20" fill="#0E1220"/>
+    <circle cx="68" cy="18" r="20" fill="#0E1220"/>
+
+    <!-- Subtle crisp catchlights (pure geometric dots) -->
+    <circle cx="-77" cy="9" r="6" fill="#FFFFFF"/>
+    <circle cx="59" cy="9" r="6" fill="#FFFFFF"/>
+
+    <!-- Sculptural minimalist nose/beak diamond bridging the brow -->
+    <path d="M 0 -22 L 26 42 L 0 98 L -26 42 Z" fill="url(#ivory)"/>
+    <path d="M 0 16 L 13 44 L 0 76 L -13 44 Z" fill="url(#gold)"/>
+
+    <!-- Clean V-brow accent bar uniting the owl's gaze -->
+    <path d="M -166 -94 L 0 -30 L 166 -94 L 154 -64 L 0 -2 L -154 -64 Z" fill="url(#ivory)"/>
+  </g>
+</svg>
