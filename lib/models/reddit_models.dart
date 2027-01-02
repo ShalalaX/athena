@@ -1,3 +1,183 @@
+/// Parsed entry from Reddit's `media_metadata` map (used in comments and
+/// selftext posts for native `![img](id)`, `![gif](id)`, `![gif](giphy|id)`,
+/// and custom `![img](emote|...)` embeds).
+class RedditMediaMetadataItem {
+  final String id;
+  final String type; // Image, AnimatedImage, RedditVideo, Emoji
+  final String? mimeType;
+  final String? imageUrl;
+  final String? gifUrl;
+  final String? mp4Url;
+  final String? posterUrl;
+  final String? canonicalUrl;
+  final String? extUrl;
+  final List<String> previewUrls;
+  final int width;
+  final int height;
+  final bool isAnimated;
+  final bool isEmoji;
+
+  const RedditMediaMetadataItem({
+    required this.id,
+    required this.type,
+    this.mimeType,
+    this.imageUrl,
+    this.gifUrl,
+    this.mp4Url,
+    this.posterUrl,
+    this.canonicalUrl,
+    this.extUrl,
+    this.previewUrls = const [],
+    this.width = 0,
+    this.height = 0,
+    this.isAnimated = false,
+    this.isEmoji = false,
+  });
+
+  /// Ordered deduplicated image/GIF URL candidates for rendering inline.
+  List<String> candidateImageUrls() {
+    final out = <String>[];
+    void add(String? u) {
+      if (u == null) return;
+      final clean = RedditPost.unescapeHtml(u.trim());
+      if (clean.startsWith('http') && !out.contains(clean)) {
+        out.add(clean);
+      }
+    }
+
+    if (isAnimated) {
+      add(gifUrl);
+      add(imageUrl);
+      add(canonicalUrl);
+      add(posterUrl);
+      for (final p in previewUrls.reversed) {
+        add(p);
+      }
+      add(extUrl);
+    } else {
+      add(imageUrl);
+      add(canonicalUrl);
+      add(gifUrl);
+      for (final p in previewUrls.reversed) {
+        add(p);
+      }
+      add(posterUrl);
+      add(extUrl);
+    }
+    return out;
+  }
+
+  static Map<String, RedditMediaMetadataItem> parseMap(dynamic raw) {
+    if (raw is! Map) return const {};
+    final result = <String, RedditMediaMetadataItem>{};
+
+    for (final entry in raw.entries) {
+      final key = entry.key?.toString().trim() ?? '';
+      final val = entry.value;
+      if (key.isEmpty || val is! Map) continue;
+
+      final status = (val['status'] as String?)?.toLowerCase();
+      if (status != null && status != 'valid' && status != 'unprocessed') {
+        continue;
+      }
+
+      final eType = (val['e'] as String?)?.trim() ?? 'Image';
+      final tTag = (val['t'] as String?)?.trim().toLowerCase() ?? '';
+      final mime = (val['m'] as String?)?.trim();
+      final isEmoji = tTag == 'emoji' ||
+          tTag == 'sticker' ||
+          key.toLowerCase().startsWith('emote|');
+      final isAnimated = eType == 'AnimatedImage' ||
+          eType == 'RedditVideo' ||
+          (mime?.toLowerCase().contains('gif') ?? false);
+
+      final s = val['s'] is Map ? val['s'] as Map : null;
+      String? cleanUrl(dynamic v) {
+        if (v is! String || v.trim().isEmpty) return null;
+        final u = RedditPost.unescapeHtml(v.trim());
+        return u.startsWith('http') ? u : null;
+      }
+
+      final imageUrl = cleanUrl(s?['u']);
+      final gifUrl = cleanUrl(s?['gif']);
+      final mp4Url = cleanUrl(s?['mp4']) ??
+          cleanUrl(val['hlsUrl']) ??
+          cleanUrl(val['dashUrl']);
+      final extUrl = cleanUrl(val['ext']);
+
+      var width =
+          (s?['x'] as num?)?.toInt() ?? (val['x'] as num?)?.toInt() ?? 0;
+      var height =
+          (s?['y'] as num?)?.toInt() ?? (val['y'] as num?)?.toInt() ?? 0;
+
+      final previewUrls = <String>[];
+      String? posterUrl;
+      final pList = val['p'];
+      if (pList is List) {
+        for (final pItem in pList) {
+          if (pItem is! Map) continue;
+          final pu = cleanUrl(pItem['u']);
+          if (pu != null) {
+            previewUrls.add(pu);
+            posterUrl = pu;
+          }
+          if (width == 0 || height == 0) {
+            final px = (pItem['x'] as num?)?.toInt() ?? 0;
+            final py = (pItem['y'] as num?)?.toInt() ?? 0;
+            if (px > width && py > height) {
+              width = px;
+              height = py;
+            }
+          }
+        }
+      }
+
+      String? canonicalUrl;
+      if (!key.contains('|') && !isEmoji) {
+        final ext = _extFromMime(mime) ?? (isAnimated ? 'gif' : 'jpg');
+        canonicalUrl = 'https://i.redd.it/$key.$ext';
+      }
+
+      if (imageUrl == null &&
+          gifUrl == null &&
+          mp4Url == null &&
+          previewUrls.isEmpty &&
+          extUrl == null &&
+          canonicalUrl == null) {
+        continue;
+      }
+
+      result[key] = RedditMediaMetadataItem(
+        id: key,
+        type: eType,
+        mimeType: mime,
+        imageUrl: imageUrl,
+        gifUrl: gifUrl,
+        mp4Url: mp4Url,
+        posterUrl: posterUrl,
+        canonicalUrl: canonicalUrl,
+        extUrl: extUrl,
+        previewUrls: previewUrls,
+        width: width,
+        height: height,
+        isAnimated: isAnimated,
+        isEmoji: isEmoji,
+      );
+    }
+
+    return result;
+  }
+
+  static String? _extFromMime(String? mime) {
+    final m = mime?.toLowerCase() ?? '';
+    if (m.contains('gif')) return 'gif';
+    if (m.contains('png')) return 'png';
+    if (m.contains('webp')) return 'webp';
+    if (m.contains('jpeg') || m.contains('jpg')) return 'jpg';
+    return null;
+  }
+}
+
 class RedditGalleryItem {
   final String id;
   final String url;
@@ -68,6 +248,7 @@ class RedditPost {
   final String? flairBackgroundColor;
   final String? flairTextColor;
   final List<RedditGalleryItem> galleryItems;
+  final Map<String, RedditMediaMetadataItem> mediaMetadata;
   final bool isRestoredFromArchive;
   final String? archiveStatusLabel; // e.g. 'HIDDEN', 'MOD REMOVED', 'DELETED'
   final String? removedByCategory;
@@ -108,6 +289,7 @@ class RedditPost {
     this.flairBackgroundColor,
     this.flairTextColor,
     this.galleryItems = const [],
+    this.mediaMetadata = const {},
     this.isRestoredFromArchive = false,
     this.archiveStatusLabel,
     this.removedByCategory,
@@ -343,6 +525,7 @@ class RedditPost {
       flairBackgroundColor: flairBackgroundColor,
       flairTextColor: flairTextColor,
       galleryItems: galleryItems ?? this.galleryItems,
+      mediaMetadata: mediaMetadata,
       isRestoredFromArchive:
           isRestoredFromArchive ?? this.isRestoredFromArchive,
       archiveStatusLabel: archiveStatusLabel ?? this.archiveStatusLabel,
@@ -574,6 +757,7 @@ class RedditPost {
       flairBackgroundColor: data['link_flair_background_color'] as String?,
       flairTextColor: data['link_flair_text_color'] as String?,
       galleryItems: galleryItems,
+      mediaMetadata: RedditMediaMetadataItem.parseMap(data['media_metadata']),
       removedByCategory: data['removed_by_category'] as String?,
       isRobotIndexable: (data['is_robot_indexable'] as bool?) ?? true,
     );
@@ -598,6 +782,7 @@ class RedditComment {
   final bool saved;
   final List<RedditComment> replies;
   final bool isRestoredFromArchive;
+  final Map<String, RedditMediaMetadataItem> mediaMetadata;
   final String? subreddit;
   final String? linkId;
   final String? permalink;
@@ -621,6 +806,7 @@ class RedditComment {
     this.saved = false,
     this.replies = const [],
     this.isRestoredFromArchive = false,
+    this.mediaMetadata = const {},
     this.subreddit,
     this.linkId,
     this.permalink,
@@ -668,6 +854,7 @@ class RedditComment {
     bool? saved,
     List<RedditComment>? replies,
     bool? isRestoredFromArchive,
+    Map<String, RedditMediaMetadataItem>? mediaMetadata,
     String? subreddit,
     String? linkId,
     String? permalink,
@@ -692,6 +879,7 @@ class RedditComment {
       replies: replies ?? this.replies,
       isRestoredFromArchive:
           isRestoredFromArchive ?? this.isRestoredFromArchive,
+      mediaMetadata: mediaMetadata ?? this.mediaMetadata,
       subreddit: subreddit ?? this.subreddit,
       linkId: linkId ?? this.linkId,
       permalink: permalink ?? this.permalink,
@@ -755,6 +943,7 @@ class RedditComment {
           likes: d['likes'] as bool?,
           saved: (d['saved'] as bool?) ?? false,
           replies: nestedReplies,
+          mediaMetadata: RedditMediaMetadataItem.parseMap(d['media_metadata']),
           subreddit: (d['subreddit'] as String?)?.trim(),
           linkId: d['link_id'] as String?,
           permalink: d['permalink'] as String?,

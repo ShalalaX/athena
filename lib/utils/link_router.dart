@@ -9,6 +9,15 @@ import '../screens/user_profile_screen.dart';
 import '../services/app_state.dart';
 import '../services/morphe_patch_services.dart';
 import '../services/ublock_engine.dart';
+import '../widgets/inline_feed_video_player.dart';
+
+final Set<String> _inFlightNavUrls = {};
+
+Future<void> _launchExternalSafe(Uri uri) async {
+  try {
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  } catch (_) {}
+}
 
 /// Unified Athena link router respecting:
 /// - In-App Browser (with uBlock Shield) as default vs. external system browser
@@ -32,114 +41,126 @@ Future<void> openAthenaLink({
       ? UBlockEngine.stripTrackingParams(url.trim())
       : url.trim();
 
-  // 1. Resolve Reddit /s/ share links
-  if (morphe.resolveSLinks && SLinkResolverService.isSLink(cleanUrl)) {
-    final permalink = await appState.api.resolveRedditUrlToPermalink(
-      cleanUrl,
-      config: appState.spoofConfig,
-      morphe: morphe,
-    );
-    if (permalink != null && context.mounted) {
-      await Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => PostDetailScreen(
-            appState: appState,
-            permalink: permalink,
-          ),
-        ),
-      );
-      return;
-    }
-  }
+  if (!_inFlightNavUrls.add(cleanUrl)) return;
+  try {
+    InlineVideoCoordinator.releaseAll();
 
-  final uri = Uri.tryParse(cleanUrl);
-  final host = (uri?.host ?? '').toLowerCase();
-  final lower = cleanUrl.toLowerCase();
-
-  // 2. Reddit in-app links (posts, users, subreddits)
-  if (host.endsWith('reddit.com')) {
-    final segments = uri?.pathSegments ?? const [];
-    if (segments.contains('comments') && uri != null && context.mounted) {
-      await Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => PostDetailScreen(
-            appState: appState,
-            permalink: uri.path,
-          ),
-        ),
+    // 1. Resolve Reddit /s/ share links
+    if (morphe.resolveSLinks && SLinkResolverService.isSLink(cleanUrl)) {
+      final permalink = await appState.api.resolveRedditUrlToPermalink(
+        cleanUrl,
+        config: appState.spoofConfig,
+        morphe: morphe,
       );
-      return;
+      if (permalink != null && context.mounted) {
+        await Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => PostDetailScreen(
+              appState: appState,
+              permalink: permalink,
+            ),
+          ),
+        );
+        return;
+      }
     }
-    if (segments.length >= 2 &&
-        (segments[0] == 'u' || segments[0] == 'user') &&
+
+    final uri = Uri.tryParse(cleanUrl);
+    final host = (uri?.host ?? '').toLowerCase();
+    final pathLower = (uri?.path ?? '').toLowerCase();
+
+    // 2. Reddit in-app links (posts, users, subreddits) — exact domain match
+    if (host == 'reddit.com' || host.endsWith('.reddit.com')) {
+      final segments = uri?.pathSegments ?? const [];
+      if (segments.contains('comments') && uri != null && context.mounted) {
+        await Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => PostDetailScreen(
+              appState: appState,
+              permalink: uri.path,
+            ),
+          ),
+        );
+        return;
+      }
+      if (segments.length >= 2 &&
+          (segments[0] == 'u' || segments[0] == 'user') &&
+          context.mounted) {
+        await Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => UserProfileScreen(
+              appState: appState,
+              username: segments[1],
+            ),
+          ),
+        );
+        return;
+      }
+      if (segments.length >= 2 && segments[0] == 'r' && context.mounted) {
+        await Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => FeedScreen(
+              appState: appState,
+              initialSubreddit: segments[1],
+              showBackButton: true,
+            ),
+          ),
+        );
+        return;
+      }
+    }
+
+    // 3. Direct images/GIFs (checks uri.path so query params like ?width=640 work!)
+    if (morphe.openRedditImageLinksInApp &&
+        (host == 'i.redd.it' ||
+            host == 'preview.redd.it' ||
+            host == 'external-preview.redd.it' ||
+            host == 'i.imgur.com' ||
+            host == 'i.ibb.co' ||
+            pathLower.endsWith('.jpg') ||
+            pathLower.endsWith('.jpeg') ||
+            pathLower.endsWith('.png') ||
+            pathLower.endsWith('.webp') ||
+            pathLower.endsWith('.gif')) &&
         context.mounted) {
       await Navigator.of(context).push(
         MaterialPageRoute(
-          builder: (_) => UserProfileScreen(
+          builder: (_) => MediaViewerScreen(
             appState: appState,
-            username: segments[1],
+            mediaUrl: cleanUrl,
+            title: title ?? 'Image',
           ),
         ),
       );
       return;
     }
-    if (segments.length >= 2 && segments[0] == 'r' && context.mounted) {
+
+    // 4. YouTube external playback fallback
+    if (morphe.youtubePlaybackExternalFallback &&
+        (host == 'youtube.com' ||
+            host.endsWith('.youtube.com') ||
+            host == 'youtu.be')) {
+      await _launchExternalSafe(Uri.parse(cleanUrl));
+      return;
+    }
+
+    // 5. Default: Athena In-App Browser with uBlock Shield (configurable!)
+    if (!forceExternal && appState.useInAppBrowser && context.mounted) {
       await Navigator.of(context).push(
         MaterialPageRoute(
-          builder: (_) => FeedScreen(
+          builder: (_) => InAppBrowserScreen(
             appState: appState,
-            initialSubreddit: segments[1],
-            showBackButton: true,
+            initialUrl: cleanUrl,
+            initialTitle: title,
           ),
         ),
       );
       return;
     }
-  }
 
-  // 3. Direct images -> in-app MediaViewer
-  if (morphe.openRedditImageLinksInApp &&
-      (host == 'i.redd.it' ||
-          host == 'i.imgur.com' ||
-          lower.endsWith('.jpg') ||
-          lower.endsWith('.jpeg') ||
-          lower.endsWith('.png') ||
-          lower.endsWith('.webp') ||
-          lower.endsWith('.gif')) &&
-      context.mounted) {
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => MediaViewerScreen(
-          appState: appState,
-          mediaUrl: cleanUrl,
-          title: title ?? 'Image',
-        ),
-      ),
-    );
-    return;
+    // 6. System default external browser
+    await _launchExternalSafe(Uri.parse(cleanUrl));
+  } finally {
+    _inFlightNavUrls.remove(cleanUrl);
   }
-
-  // 4. YouTube external playback fallback
-  if (morphe.youtubePlaybackExternalFallback &&
-      (host.contains('youtube.com') || host.contains('youtu.be'))) {
-    await launchUrl(Uri.parse(cleanUrl), mode: LaunchMode.externalApplication);
-    return;
-  }
-
-  // 5. Default: Athena In-App Browser with uBlock Shield (configurable!)
-  if (!forceExternal && appState.useInAppBrowser && context.mounted) {
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => InAppBrowserScreen(
-          appState: appState,
-          initialUrl: cleanUrl,
-          initialTitle: title,
-        ),
-      ),
-    );
-    return;
-  }
-
-  // 6. System default external browser
-  await launchUrl(Uri.parse(cleanUrl), mode: LaunchMode.externalApplication);
 }

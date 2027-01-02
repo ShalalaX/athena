@@ -556,14 +556,16 @@ class _PostCardState extends State<PostCard> {
         ),
       );
     } else {
+      // Decode blurred NSFW/spoiler previews at tiny 64px resolution (~225x less GPU blur cost!)
       mediaContent = _maybeBlur(
         shouldBlur: shouldBlur,
-        sigma: 18,
+        sigma: shouldBlur ? 6 : 0,
         child: AthenaResilientImage(
           appState: widget.appState,
           candidateUrls: candidates,
           enableWaybackFallback: enableWayback,
-          memCacheWidth: 960,
+          memCacheWidth: shouldBlur ? 64 : 960,
+          memCacheHeight: shouldBlur ? 64 : 1440,
           fit: BoxFit.cover,
         ),
       );
@@ -578,6 +580,7 @@ class _PostCardState extends State<PostCard> {
           : (isMultiGallery || inlineVideoUrl != null ? null : _openMediaOrLink),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(12),
+        clipBehavior: inlineVideoUrl != null ? Clip.hardEdge : Clip.antiAlias,
         child: AspectRatio(
           aspectRatio: p.mediaAspectRatio,
           child: Stack(

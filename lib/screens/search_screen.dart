@@ -1,3 +1,4 @@
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
 import '../models/reddit_models.dart';
@@ -437,7 +438,13 @@ class _SearchScreenState extends State<SearchScreen> {
               : null,
           child: CircleAvatar(
             backgroundColor: palette.accent.withValues(alpha: 0.16),
-            backgroundImage: hasIcon ? NetworkImage(sub.iconUrl!) : null,
+            backgroundImage: hasIcon
+                ? ResizeImage(
+                    CachedNetworkImageProvider(sub.iconUrl!),
+                    width: 96,
+                    height: 96,
+                  )
+                : null,
             child: !hasIcon
                 ? Text(
                     sub.name.isNotEmpty ? sub.name[0].toUpperCase() : 'R',

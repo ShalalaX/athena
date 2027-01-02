@@ -70,7 +70,7 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
   final GlobalKey _topSectionsKey = GlobalKey();
   final GlobalKey _railKey = GlobalKey();
   double _cachedTopSectionsHeight = 0;
-  String? _activeScrubLetter;
+  final ValueNotifier<String?> _activeScrubLetter = ValueNotifier<String?>(null);
 
   @override
   void initState() {
@@ -82,6 +82,7 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
   void dispose() {
     _scrollController.dispose();
     _filterCtrl.dispose();
+    _activeScrubLetter.dispose();
     super.dispose();
   }
 
@@ -213,7 +214,8 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
     final grouped = <String, List<RedditSubreddit>>{};
     for (final sub in list) {
       final first = sub.name.isNotEmpty ? sub.name[0].toUpperCase() : '#';
-      final key = RegExp(r'^[A-Z]$').hasMatch(first) ? first : '#';
+      final code = first.codeUnitAt(0);
+      final key = (code >= 65 && code <= 90) ? first : '#';
       grouped.putIfAbsent(key, () => []).add(sub);
     }
     return grouped;
@@ -231,9 +233,9 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
     List<String> sortedLetters,
     Map<String, List<RedditSubreddit>> groupedSubs,
   ) {
-    if (_activeScrubLetter != letter) {
+    if (_activeScrubLetter.value != letter) {
       HapticFeedback.selectionClick();
-      setState(() => _activeScrubLetter = letter);
+      _activeScrubLetter.value = letter;
     }
     if (!_scrollController.hasClients) return;
     _measureTopSectionsHeight();
@@ -693,7 +695,7 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
                         const Duration(milliseconds: 280),
                         () {
                           if (mounted) {
-                            setState(() => _activeScrubLetter = null);
+                            _activeScrubLetter.value = null;
                           }
                         },
                       ),
@@ -713,72 +715,80 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
                         groupedSubs,
                       ),
                       onVerticalDragEnd: (_) =>
-                          setState(() => _activeScrubLetter = null),
+                          _activeScrubLetter.value = null,
                       onVerticalDragCancel: () =>
-                          setState(() => _activeScrubLetter = null),
-                      child: Container(
-                        key: _railKey,
-                        padding: const EdgeInsets.symmetric(
-                          vertical: 6,
-                          horizontal: 5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: palette.bar.withValues(alpha: 0.78),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: sortedLetters
-                              .map(
-                                (letter) => SizedBox(
-                                  height: 16,
-                                  width: 16,
-                                  child: Center(
-                                    child: Text(
-                                      letter,
-                                      style: TextStyle(
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.w800,
-                                        color: _activeScrubLetter == letter
-                                            ? palette.accent
-                                            : palette.mutedText,
+                          _activeScrubLetter.value = null,
+                      child: ValueListenableBuilder<String?>(
+                        valueListenable: _activeScrubLetter,
+                        builder: (_, activeLetter, _) => Container(
+                          key: _railKey,
+                          padding: const EdgeInsets.symmetric(
+                            vertical: 6,
+                            horizontal: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: palette.bar.withValues(alpha: 0.78),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: sortedLetters
+                                .map(
+                                  (letter) => SizedBox(
+                                    height: 16,
+                                    width: 16,
+                                    child: Center(
+                                      child: Text(
+                                        letter,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: activeLetter == letter
+                                              ? palette.accent
+                                              : palette.mutedText,
+                                        ),
                                       ),
                                     ),
                                   ),
-                                ),
-                              )
-                              .toList(),
+                                )
+                                .toList(),
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
 
-              // Floating Glass Letter HUD while scrubbing A-Z rail
-              if (_activeScrubLetter != null)
-                Center(
-                  child: Container(
-                    width: 66,
-                    height: 66,
-                    decoration: BoxDecoration(
-                      color: palette.elevated.withValues(alpha: 0.92),
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(
-                        color: palette.accent.withValues(alpha: 0.6),
+              // Floating Glass Letter HUD while scrubbing A-Z rail (zero list rebuilds!)
+              ValueListenableBuilder<String?>(
+                valueListenable: _activeScrubLetter,
+                builder: (_, activeLetter, _) {
+                  if (activeLetter == null) return const SizedBox.shrink();
+                  return Center(
+                    child: Container(
+                      width: 66,
+                      height: 66,
+                      decoration: BoxDecoration(
+                        color: palette.elevated.withValues(alpha: 0.92),
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(
+                          color: palette.accent.withValues(alpha: 0.6),
+                        ),
                       ),
-                    ),
-                    child: Center(
-                      child: Text(
-                        _activeScrubLetter!,
-                        style: TextStyle(
-                          fontSize: 30,
-                          fontWeight: FontWeight.w900,
-                          color: palette.accent,
+                      child: Center(
+                        child: Text(
+                          activeLetter,
+                          style: TextStyle(
+                            fontSize: 30,
+                            fontWeight: FontWeight.w900,
+                            color: palette.accent,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ),
+                  );
+                },
+              ),
             ],
           ),
         );

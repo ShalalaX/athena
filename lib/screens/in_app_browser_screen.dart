@@ -9,6 +9,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../services/app_state.dart';
 import '../services/morphe_patch_services.dart';
 import '../services/ublock_engine.dart';
+import '../widgets/inline_feed_video_player.dart';
 import 'user_profile_screen.dart';
 
 /// Athena In-App Browser powered by WebView + built-in uBlock Origin-style
@@ -38,12 +39,13 @@ class _InAppBrowserScreenState extends State<InAppBrowserScreen> {
   bool _canGoForward = false;
   bool _readerMode = false;
 
-  int _blockedCount = 0;
+  final ValueNotifier<int> _blockedCount = ValueNotifier<int>(0);
   final List<String> _blockedLog = [];
 
   @override
   void initState() {
     super.initState();
+    InlineVideoCoordinator.releaseAll();
     _currentUrl = widget.appState.ublockStripTrackingParams
         ? UBlockEngine.stripTrackingParams(widget.initialUrl)
         : widget.initialUrl;
@@ -60,14 +62,12 @@ class _InAppBrowserScreenState extends State<InAppBrowserScreen> {
             final decoded = jsonDecode(msg.message) as Map<String, dynamic>;
             final kind = decoded['kind'] as String? ?? 'network';
             final target = decoded['target'] as String? ?? '';
-            setState(() {
-              _blockedCount++;
-              final label = '[$kind] $target';
-              if (!_blockedLog.contains(label)) {
-                _blockedLog.insert(0, label);
-                if (_blockedLog.length > 60) _blockedLog.removeLast();
-              }
-            });
+            final label = '[$kind] $target';
+            if (!_blockedLog.contains(label)) {
+              _blockedLog.insert(0, label);
+              if (_blockedLog.length > 60) _blockedLog.removeLast();
+            }
+            _blockedCount.value = _blockedCount.value + 1;
           } catch (_) {}
         },
       )
@@ -78,18 +78,22 @@ class _InAppBrowserScreenState extends State<InAppBrowserScreen> {
           },
           onPageStarted: (url) {
             if (!mounted) return;
+            _blockedLog.clear();
+            _blockedCount.value = 0;
             setState(() {
               _currentUrl = url;
-              _blockedCount = 0;
-              _blockedLog.clear();
               _readerMode = false;
             });
             _injectUBlockIfActive(url);
           },
           onPageFinished: (url) async {
+            if (!mounted) return;
             await _injectUBlockIfActive(url);
+            if (!mounted) return;
             final title = await _controller.getTitle();
+            if (!mounted) return;
             final back = await _controller.canGoBack();
+            if (!mounted) return;
             final fwd = await _controller.canGoForward();
             if (!mounted) return;
             setState(() {
@@ -113,13 +117,12 @@ class _InAppBrowserScreenState extends State<InAppBrowserScreen> {
                 widget.appState.ublock.shouldBlockUrl(request.url)) {
               final hitHost = _hostOf(request.url);
               if (mounted) {
-                setState(() {
-                  _blockedCount++;
-                  final entry = '[nav] $hitHost';
-                  if (!_blockedLog.contains(entry)) {
-                    _blockedLog.insert(0, entry);
-                  }
-                });
+                final entry = '[nav] $hitHost';
+                if (!_blockedLog.contains(entry)) {
+                  _blockedLog.insert(0, entry);
+                  if (_blockedLog.length > 60) _blockedLog.removeLast();
+                }
+                _blockedCount.value = _blockedCount.value + 1;
               }
               return NavigationDecision.prevent;
             }
@@ -129,6 +132,16 @@ class _InAppBrowserScreenState extends State<InAppBrowserScreen> {
       );
 
     _controller.loadRequest(Uri.parse(_currentUrl));
+  }
+
+  @override
+  void dispose() {
+    _blockedCount.dispose();
+    _controller
+      ..removeJavaScriptChannel('AthenaUBlock')
+      ..setNavigationDelegate(NavigationDelegate())
+      ..loadRequest(Uri.parse('about:blank'));
+    super.dispose();
   }
 
   String _hostOf(String url) =>
@@ -302,7 +315,7 @@ class _InAppBrowserScreenState extends State<InAppBrowserScreen> {
                       Expanded(
                         child: _statBox(
                           label: 'Blocked on page',
-                          value: '$_blockedCount',
+                          value: '${_blockedCount.value}',
                           palette: palette,
                         ),
                       ),
@@ -527,14 +540,17 @@ class _InAppBrowserScreenState extends State<InAppBrowserScreen> {
                         : palette.mutedText,
                   ),
                   const SizedBox(width: 4),
-                  Text(
-                    shieldActive ? '$_blockedCount' : 'OFF',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w800,
-                      color: shieldActive
-                          ? const Color(0xFF34C759)
-                          : palette.mutedText,
+                  ValueListenableBuilder<int>(
+                    valueListenable: _blockedCount,
+                    builder: (_, count, _) => Text(
+                      shieldActive ? '$count' : 'OFF',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: shieldActive
+                            ? const Color(0xFF34C759)
+                            : palette.mutedText,
+                      ),
                     ),
                   ),
                 ],

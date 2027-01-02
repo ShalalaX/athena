@@ -178,7 +178,13 @@ class RedditAuthService {
     }
 
     final body = jsonDecode(response.body) as Map<String, dynamic>;
-    final accessToken = body['access_token'] as String;
+    if (body['error'] != null) {
+      throw Exception('Reddit OAuth error: ${body['error']}');
+    }
+    final accessToken = body['access_token'] as String?;
+    if (accessToken == null || accessToken.isEmpty) {
+      throw Exception('Reddit returned empty access token on refresh');
+    }
     final newRefresh = (body['refresh_token'] as String?) ?? session.refreshToken;
     final expiresIn = (body['expires_in'] as num?)?.toInt() ?? 3600;
 

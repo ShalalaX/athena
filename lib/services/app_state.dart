@@ -1,12 +1,17 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/morphe_settings.dart';
 import '../models/reddit_models.dart';
 import '../models/spoof_client_config.dart';
 import '../theme/athena_themes.dart';
+import 'athena_http_client.dart';
 import 'morphe_patch_services.dart';
 import 'morphe_platform_channel.dart';
 import 'openapi_discovery_service.dart';
@@ -62,8 +67,6 @@ class AppState extends ChangeNotifier {
   static const String _keyLiquidGlassNav = 'athena_liquid_glass_nav';
   static const String _keyAutoHideBottomBar = 'athena_auto_hide_bottom_bar_v2';
   static const String _keyInlineVideoAutoplay = 'athena_inline_video_autoplay';
-  static const String _keyJumpFabOnLeft = 'athena_jump_fab_on_left';
-  static const String _keyJumpFabBottomOffset = 'athena_jump_fab_bottom_offset';
   static const String _keyCompactMode = 'athena_compact_mode';
   static const String _keyBoldTitles = 'athena_bold_titles';
   static const String _keyBlurNsfw = 'athena_blur_nsfw';
@@ -139,8 +142,6 @@ class AppState extends ChangeNotifier {
   bool _liquidGlassNav = true;
   bool _autoHideBottomBar = false;
   InlineVideoAutoplay _inlineVideoAutoplay = InlineVideoAutoplay.wifiOnly;
-  bool _jumpFabOnLeft = false;
-  double _jumpFabBottomOffset = 22.0;
   bool _compactPosts = false;
   bool _boldPostTitles = true;
   bool _blurNsfw = true;
@@ -170,6 +171,26 @@ class AppState extends ChangeNotifier {
   final ValueNotifier<int> shellRevision = ValueNotifier<int>(0);
   void _bumpShell() => shellRevision.value++;
 
+  /// Dedicated notifier for crash logs so errors never trigger global rebuilds.
+  final ValueNotifier<int> crashLogRevision = ValueNotifier<int>(0);
+  bool _crashNotifyScheduled = false;
+
+  // Single-flight OAuth token refresh state & failure backoff
+  Future<RedditSession?>? _refreshInFlight;
+  DateTime? _lastRefreshFailure;
+
+  // Debounced disk persistence for read/recent post history
+  Timer? _readPersistTimer;
+  bool _readIdsDirty = false;
+  bool _recentPostsDirty = false;
+
+  // Cached resolved theme palette (avoids hex parsing & allocation per build)
+  AthenaThemePalette? _cachedPalette;
+
+  static const int _maxReadPostIds = 1500;
+  static const int _maxHiddenPostIds = 2000;
+  static const int _maxSavedCategories = 2000;
+
   List<String> _favoriteSubreddits = [
     'Android',
     'FlutterDev',
@@ -188,13 +209,45 @@ class AppState extends ChangeNotifier {
   Map<String, String> _savedCategories = {};
   final List<String> _crashLogs = [];
 
-  final RedditApiService api = RedditApiService();
-  final WaybackMachineService wayback = WaybackMachineService();
-  final RedgifsService redgifs = RedgifsService();
-  final MediaDownloadService downloads = MediaDownloadService();
-  final ImageUploadService uploads = ImageUploadService();
-  final SynccitService synccit = SynccitService();
+  /// Single shared, lifecycle-resettable HTTP client across all Athena services.
+  final AthenaHttpClient httpClient = AthenaHttpClient();
+  late final RedditApiService api = RedditApiService(client: httpClient);
+  late final WaybackMachineService wayback =
+      WaybackMachineService(client: httpClient);
+  late final RedgifsService redgifs = RedgifsService(client: httpClient);
+  late final MediaDownloadService downloads =
+      MediaDownloadService(client: httpClient);
+  late final ImageUploadService uploads = ImageUploadService(client: httpClient);
+  late final SynccitService synccit = SynccitService(client: httpClient);
   final UBlockEngine ublock = UBlockEngine();
+
+  /// Recycles keep-alive HTTP sockets after Android backgrounding/Doze.
+  void resetHttpClients() {
+    httpClient.reset();
+  }
+
+  /// Flushes any debounced read-history writes immediately (e.g. on app pause).
+  Future<void> flushPendingWrites() async {
+    _readPersistTimer?.cancel();
+    _readPersistTimer = null;
+    if (_readIdsDirty) {
+      _readIdsDirty = false;
+      await _prefs?.setStringList(_keyReadPostIds, _readPostIds.toList());
+    }
+    if (_recentPostsDirty) {
+      _recentPostsDirty = false;
+      await _prefs?.setString(_keyRecentPosts, jsonEncode(_recentlyReadPosts));
+    }
+  }
+
+  @override
+  void dispose() {
+    _readPersistTimer?.cancel();
+    httpClient.close();
+    shellRevision.dispose();
+    crashLogRevision.dispose();
+    super.dispose();
+  }
 
   bool get customApiEnabled => _customApiEnabled;
   String get customApiBaseUrl => _customApiBaseUrl;
@@ -223,8 +276,6 @@ class AppState extends ChangeNotifier {
   bool get liquidGlassNav => _liquidGlassNav;
   bool get autoHideBottomBar => _autoHideBottomBar;
   InlineVideoAutoplay get inlineVideoAutoplay => _inlineVideoAutoplay;
-  bool get jumpFabOnLeft => _jumpFabOnLeft;
-  double get jumpFabBottomOffset => _jumpFabBottomOffset;
   bool get compactPosts => _compactPosts;
   bool get boldPostTitles => _boldPostTitles;
   bool get blurNsfw => _blurNsfw;
@@ -261,7 +312,9 @@ class AppState extends ChangeNotifier {
   Map<String, String> get savedCategories => Map.unmodifiable(_savedCategories);
   List<String> get crashLogs => List.unmodifiable(_crashLogs);
 
-  AthenaThemePalette get palette {
+  AthenaThemePalette get palette => _cachedPalette ??= _computePalette();
+
+  AthenaThemePalette _computePalette() {
     final base = resolveThemePalette(_themeId);
     final customAccent = FlairContrastHelper.parseHex(_customAccentHex);
     if (customAccent == null) return base;
@@ -308,14 +361,12 @@ class AppState extends ChangeNotifier {
       await _prefs!.setString(_keyThemeId, _themeId);
     }
     _customAccentHex = _prefs!.getString(_keyCustomAccent);
+    _cachedPalette = _computePalette();
     _liquidGlassNav = _prefs!.getBool(_keyLiquidGlassNav) ?? true;
     _autoHideBottomBar = _prefs!.getBool(_keyAutoHideBottomBar) ?? false;
     _inlineVideoAutoplay = InlineVideoAutoplay.fromName(
       _prefs!.getString(_keyInlineVideoAutoplay),
     );
-    _jumpFabOnLeft = _prefs!.getBool(_keyJumpFabOnLeft) ?? false;
-    _jumpFabBottomOffset =
-        (_prefs!.getDouble(_keyJumpFabBottomOffset) ?? 22.0).clamp(16.0, 420.0);
     _compactPosts = _prefs!.getBool(_keyCompactMode) ?? false;
     _boldPostTitles = _prefs!.getBool(_keyBoldTitles) ?? true;
     _blurNsfw = _prefs!.getBool(_keyBlurNsfw) ?? true;
@@ -363,14 +414,22 @@ class AppState extends ChangeNotifier {
         _prefs!.getBool(_keyUBlockStripTracking) ?? true;
     _ublockCustomRules = _prefs!.getString(_keyUBlockCustomRules) ?? '';
     _ublockRemoteListUrl = _prefs!.getString(_keyUBlockRemoteUrl) ?? '';
-    _ublockRemoteListBody = _prefs!.getString(_keyUBlockRemoteBody) ?? '';
+    final hasRemoteList = _ublockRemoteListUrl.isNotEmpty ||
+        _prefs!.containsKey(_keyUBlockRemoteBody);
+    _ublockRemoteListBody =
+        hasRemoteList ? await _loadRemoteUBlockListMigratingPrefs() : '';
     _ublockDisabledDomains
       ..clear()
       ..addAll(_prefs!.getStringList(_keyUBlockDisabledDomains) ?? const []);
-    ublock.rebuild(
-      customFilters: _ublockCustomRules,
-      remoteFilters: _ublockRemoteListBody,
-    );
+    // Skip redundant built-in-only compile if user has no custom/remote rules
+    if (_ublockCustomRules.isNotEmpty || _ublockRemoteListBody.isNotEmpty) {
+      await ublock.rebuildAsync(
+        customFilters: _ublockCustomRules,
+        remoteFilters: _ublockRemoteListBody,
+      );
+      // Free multi-MB raw string from RAM once compiled
+      _ublockRemoteListBody = '';
+    }
 
     // Swipe gestures
     _swipeRightShort = SwipeAction.fromName(
@@ -442,13 +501,47 @@ class AppState extends ChangeNotifier {
       } catch (_) {}
     }
 
-    await MorphePlatformChannel.setHighRefreshRate(
-      _morphe.preferHighRefreshRate,
-    );
-
     _initialized = true;
     _bumpShell();
     notifyListeners();
+
+    // Apply refresh rate preference after first frame so window.attributes
+    // never races with Activity surface creation on cold start.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(
+        MorphePlatformChannel.setHighRefreshRate(_morphe.preferHighRefreshRate),
+      );
+    });
+  }
+
+  Future<File?> _ublockRemoteFile() async {
+    try {
+      final dir = await getApplicationSupportDirectory()
+          .timeout(const Duration(seconds: 2));
+      return File('${dir.path}/ublock_remote.txt');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String> _loadRemoteUBlockListMigratingPrefs() async {
+    final legacy = _prefs?.getString(_keyUBlockRemoteBody) ?? '';
+    final file = await _ublockRemoteFile();
+    if (legacy.isNotEmpty) {
+      if (file != null) {
+        try {
+          await file.writeAsString(legacy, flush: true);
+          await _prefs?.remove(_keyUBlockRemoteBody);
+        } catch (_) {}
+      }
+      return legacy;
+    }
+    if (file != null && await file.exists()) {
+      try {
+        return await file.readAsString();
+      } catch (_) {}
+    }
+    return '';
   }
 
   Future<void> updateSpoofConfig(SpoofClientConfig config) async {
@@ -479,10 +572,7 @@ class AppState extends ChangeNotifier {
   Future<void> signOutActiveAccount() async {
     final active = activeSession;
     if (active == null) return;
-    await api.authService.revokeToken(
-      config: _spoofConfig,
-      token: active.refreshToken,
-    );
+    final tokenToRevoke = active.refreshToken;
     _sessions.removeWhere(
       (s) => s.username.toLowerCase() == active.username.toLowerCase(),
     );
@@ -490,6 +580,13 @@ class AppState extends ChangeNotifier {
     await _persistSessions();
     _bumpShell();
     notifyListeners();
+    // Revoke server-side token in background so offline sign-out is instant
+    unawaited(
+      api.authService.revokeToken(
+        config: _spoofConfig,
+        token: tokenToRevoke,
+      ),
+    );
   }
 
   Future<void> enableReadOnlyFallback(bool enabled) async {
@@ -499,17 +596,53 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<RedditSession?> refreshActiveSession() async {
+  /// Single-flight OAuth session refresh with 20s failure cooldown.
+  /// Updates the active session in-place WITHOUT calling `_bumpShell()` so
+  /// background token refreshes never rebuild `MaterialApp` from the root.
+  Future<RedditSession?> refreshActiveSession({bool force = false}) {
     final current = activeSession;
-    if (current == null || current.refreshToken.isEmpty) return current;
+    if (current == null || current.refreshToken.isEmpty) {
+      return Future.value(current);
+    }
+    if (!force && !current.isExpired) {
+      return Future.value(current);
+    }
+    if (_refreshInFlight != null) {
+      return _refreshInFlight!;
+    }
+    if (!force &&
+        _lastRefreshFailure != null &&
+        DateTime.now().difference(_lastRefreshFailure!) <
+            const Duration(seconds: 20)) {
+      return Future.value(current);
+    }
+
+    final future = _doRefreshActiveSession(current);
+    _refreshInFlight = future;
+    future.whenComplete(() {
+      if (identical(_refreshInFlight, future)) {
+        _refreshInFlight = null;
+      }
+    });
+    return future;
+  }
+
+  Future<RedditSession?> _doRefreshActiveSession(RedditSession current) async {
     try {
       final refreshed = await api.authService.refreshSession(
         config: _spoofConfig,
         session: current,
       );
-      await addOrUpdateSession(refreshed);
+      _lastRefreshFailure = null;
+      _sessions.removeWhere(
+        (s) => s.username.toLowerCase() == refreshed.username.toLowerCase(),
+      );
+      _sessions.insert(0, refreshed);
+      _activeUsername = refreshed.username;
+      await _persistSessions();
       return refreshed;
     } catch (e) {
+      _lastRefreshFailure = DateTime.now();
       recordCrash('Token refresh error: $e');
       return current;
     }
@@ -540,6 +673,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> setTheme(String themeId) async {
     _themeId = normalizeThemeId(themeId);
+    _cachedPalette = _computePalette();
     await _prefs?.setString(_keyThemeId, _themeId);
     _bumpShell();
     notifyListeners();
@@ -547,6 +681,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> setCustomAccentHex(String? hex) async {
     _customAccentHex = (hex != null && hex.trim().isNotEmpty) ? hex.trim() : null;
+    _cachedPalette = _computePalette();
     if (_customAccentHex == null) {
       await _prefs?.remove(_keyCustomAccent);
     } else {
@@ -695,17 +830,6 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setJumpFabPosition({
-    required bool onLeft,
-    required double bottomOffset,
-  }) async {
-    _jumpFabOnLeft = onLeft;
-    _jumpFabBottomOffset = bottomOffset.clamp(16.0, 420.0);
-    await _prefs?.setBool(_keyJumpFabOnLeft, _jumpFabOnLeft);
-    await _prefs?.setDouble(_keyJumpFabBottomOffset, _jumpFabBottomOffset);
-    notifyListeners();
-  }
-
   Future<void> setCompactPosts(bool value) async {
     _compactPosts = value;
     await _prefs?.setBool(_keyCompactMode, value);
@@ -818,22 +942,29 @@ class AppState extends ChangeNotifier {
   Future<void> setUBlockCustomRules(String rules) async {
     _ublockCustomRules = rules;
     await _prefs?.setString(_keyUBlockCustomRules, rules);
-    ublock.rebuild(
+    final remoteBody = await _loadRemoteUBlockListMigratingPrefs();
+    await ublock.rebuildAsync(
       customFilters: _ublockCustomRules,
-      remoteFilters: _ublockRemoteListBody,
+      remoteFilters: remoteBody,
     );
     notifyListeners();
   }
 
   Future<int> importRemoteUBlockFilterList(String url) async {
-    final body = await UBlockEngine.fetchFilterListFromUrl(url);
+    final body = await UBlockEngine.fetchFilterListFromUrl(
+      url,
+      client: httpClient,
+    );
     _ublockRemoteListUrl = url.trim();
-    _ublockRemoteListBody = body;
     await _prefs?.setString(_keyUBlockRemoteUrl, _ublockRemoteListUrl);
-    await _prefs?.setString(_keyUBlockRemoteBody, _ublockRemoteListBody);
-    ublock.rebuild(
+    final file = await _ublockRemoteFile();
+    if (file != null) {
+      await file.writeAsString(body, flush: true);
+      await _prefs?.remove(_keyUBlockRemoteBody);
+    }
+    await ublock.rebuildAsync(
       customFilters: _ublockCustomRules,
-      remoteFilters: _ublockRemoteListBody,
+      remoteFilters: body,
     );
     notifyListeners();
     return ublock.totalRulesCount;
@@ -971,7 +1102,11 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> markPostHidden(RedditPost post) async {
+    _hiddenPostIds.remove(post.id);
     _hiddenPostIds.add(post.id);
+    while (_hiddenPostIds.length > _maxHiddenPostIds) {
+      _hiddenPostIds.remove(_hiddenPostIds.first);
+    }
     await _prefs?.setStringList(_keyHiddenPostIds, _hiddenPostIds.toList());
     notifyListeners();
     if (activeSession != null) {
@@ -986,13 +1121,16 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Apollo favorite: hide all already-read posts in the current listing!
+  /// Hide all already-read posts in the current listing.
   Future<int> hideAllReadPosts(List<RedditPost> currentPosts) async {
     var count = 0;
     for (final p in currentPosts) {
       if (_readPostIds.contains(p.id) && _hiddenPostIds.add(p.id)) {
         count++;
       }
+    }
+    while (_hiddenPostIds.length > _maxHiddenPostIds) {
+      _hiddenPostIds.remove(_hiddenPostIds.first);
     }
     if (count > 0) {
       await _prefs?.setStringList(_keyHiddenPostIds, _hiddenPostIds.toList());
@@ -1002,7 +1140,16 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> markPostRead(RedditPost post) async {
-    final changed = _readPostIds.add(post.id);
+    final alreadyRead = _readPostIds.contains(post.id);
+    // Keep insertion order as LRU so eviction drops the OLDEST entries, never new ones!
+    if (alreadyRead) {
+      _readPostIds.remove(post.id);
+    }
+    _readPostIds.add(post.id);
+    while (_readPostIds.length > _maxReadPostIds) {
+      _readPostIds.remove(_readPostIds.first);
+    }
+
     _recentlyReadPosts.removeWhere((p) => p['id'] == post.id);
     _recentlyReadPosts.insert(0, {
       'id': post.id,
@@ -1017,36 +1164,54 @@ class AppState extends ChangeNotifier {
     if (_recentlyReadPosts.length > 100) {
       _recentlyReadPosts.removeRange(100, _recentlyReadPosts.length);
     }
-    if (changed) {
-      await _prefs?.setStringList(
-        _keyReadPostIds,
-        _readPostIds.take(1500).toList(),
-      );
-      synccit.markRead(morphe: _morphe, postId: post.id);
+
+    if (!alreadyRead) {
+      _readIdsDirty = true;
+      unawaited(synccit.markRead(morphe: _morphe, postId: post.id));
     }
-    await _prefs?.setString(_keyRecentPosts, jsonEncode(_recentlyReadPosts));
-    // Note: intentionally skip global shell rebuilds; local UI reads readPostIds on demand.
+    _recentPostsDirty = true;
+    _scheduleReadHistoryPersist();
+  }
+
+  void _scheduleReadHistoryPersist() {
+    _readPersistTimer?.cancel();
+    _readPersistTimer = Timer(const Duration(milliseconds: 1500), () {
+      unawaited(flushPendingWrites());
+    });
   }
 
   Future<void> setSavedCategory(String postId, String category) async {
+    _savedCategories.remove(postId);
     _savedCategories[postId] = category;
+    while (_savedCategories.length > _maxSavedCategories) {
+      _savedCategories.remove(_savedCategories.keys.first);
+    }
     await _prefs?.setString(_keySavedCategories, jsonEncode(_savedCategories));
     notifyListeners();
   }
 
   void recordCrash(String entry) {
-    final stamped = '[${DateTime.now().toIso8601String()}] $entry';
+    final truncated =
+        entry.length > 2000 ? '${entry.substring(0, 2000)}…' : entry;
+    final stamped = '[${DateTime.now().toIso8601String()}] $truncated';
     _crashLogs.insert(0, stamped);
     if (_crashLogs.length > 50) {
       _crashLogs.removeRange(50, _crashLogs.length);
     }
-    if (_initialized) {
-      notifyListeners();
+    // Defer notification to post-frame via crashLogRevision so FlutterError.onError
+    // during build/layout can NEVER trigger a re-entrant setState/notifyListeners loop!
+    if (_initialized && !_crashNotifyScheduled) {
+      _crashNotifyScheduled = true;
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        _crashNotifyScheduled = false;
+        crashLogRevision.value++;
+      });
     }
   }
 
   void clearCrashLogs() {
     _crashLogs.clear();
+    crashLogRevision.value++;
     notifyListeners();
   }
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 
 import 'package:http/http.dart' as http;
 
@@ -6,7 +7,11 @@ import 'package:http/http.dart' as http;
 /// network, cosmetic, and URL-tracking-parameter blocker built into Athena's
 /// in-app browser.
 class UBlockEngine {
-  static const List<String> _trackingParams = [
+  static const int maxRulesPerList = 25000;
+  static const int maxRemoteListBytes = 2 * 1024 * 1024; // 2 MB cap
+  static const int maxInjectedGlobalCosmetic = 120;
+
+  static const Set<String> _trackingParams = {
     'utm_source',
     'utm_medium',
     'utm_campaign',
@@ -36,7 +41,7 @@ class UBlockEngine {
     'vero_id',
     'oly_anon_id',
     'oly_enc_id',
-  ];
+  };
 
   /// Curated uBlock Origin / EasyList / EasyPrivacy / Annoyances core ruleset.
   static const String builtInFilterList = '''
@@ -197,9 +202,12 @@ class UBlockEngine {
 
   final Set<String> _blockedDomains = {};
   final Set<String> _exceptionDomains = {};
-  final List<String> _blockedSubstrings = [];
-  final List<String> _globalCosmeticSelectors = [];
-  final Map<String, List<String>> _domainCosmeticSelectors = {};
+  final Set<String> _blockedSubstrings = {};
+  final Set<String> _globalCosmeticSelectors = {};
+  final Map<String, Set<String>> _domainCosmeticSelectors = {};
+
+  String? _cachedDomainsJson;
+  String? _cachedSubstringsJson;
 
   int get totalRulesCount =>
       _blockedDomains.length +
@@ -213,64 +221,121 @@ class UBlockEngine {
   }
 
   void rebuild({String customFilters = '', String remoteFilters = ''}) {
-    _blockedDomains.clear();
-    _exceptionDomains.clear();
-    _blockedSubstrings.clear();
-    _globalCosmeticSelectors.clear();
-    _domainCosmeticSelectors.clear();
-
-    _parseList(builtInFilterList);
-    if (remoteFilters.isNotEmpty) _parseList(remoteFilters);
-    if (customFilters.isNotEmpty) _parseList(customFilters);
+    final parsed = _compileLists(
+      builtInFilterList,
+      remoteFilters,
+      customFilters,
+    );
+    _applyCompiled(parsed);
   }
 
-  void _parseList(String raw) {
-    for (final rawLine in raw.split('\n')) {
-      final line = rawLine.trim();
-      if (line.isEmpty || line.startsWith('!') || line.startsWith('[')) {
-        continue;
-      }
+  /// Compiles large remote/custom filter lists off the UI isolate so app
+  /// startup and filter imports never drop frames.
+  Future<void> rebuildAsync({
+    String customFilters = '',
+    String remoteFilters = '',
+  }) async {
+    if (remoteFilters.length + customFilters.length < 16384) {
+      rebuild(customFilters: customFilters, remoteFilters: remoteFilters);
+      return;
+    }
+    final parsed = await Isolate.run(
+      () => _compileLists(builtInFilterList, remoteFilters, customFilters),
+    );
+    _applyCompiled(parsed);
+  }
 
-      // Cosmetic filter: ##selector or domain1,domain2##selector
-      final cosmeticIdx = line.indexOf('##');
-      if (cosmeticIdx >= 0 && !line.contains('#@#')) {
-        final domainsPart = line.substring(0, cosmeticIdx).trim();
-        final selector = line.substring(cosmeticIdx + 2).trim();
-        if (selector.isEmpty) continue;
-        if (domainsPart.isEmpty) {
-          _globalCosmeticSelectors.add(selector);
-        } else {
-          for (final d in domainsPart.split(',')) {
-            final clean = d.trim().toLowerCase();
-            if (clean.isEmpty || clean.startsWith('~')) continue;
-            _domainCosmeticSelectors.putIfAbsent(clean, () => []).add(selector);
-          }
+  void _applyCompiled(_CompiledUBlockTables tables) {
+    _blockedDomains
+      ..clear()
+      ..addAll(tables.blockedDomains);
+    _exceptionDomains
+      ..clear()
+      ..addAll(tables.exceptionDomains);
+    _blockedSubstrings
+      ..clear()
+      ..addAll(tables.blockedSubstrings);
+    _globalCosmeticSelectors
+      ..clear()
+      ..addAll(tables.globalCosmetic);
+    _domainCosmeticSelectors
+      ..clear()
+      ..addAll(tables.domainCosmetic);
+    _cachedDomainsJson = null;
+    _cachedSubstringsJson = null;
+  }
+
+  static _CompiledUBlockTables _compileLists(
+    String builtIn,
+    String remote,
+    String custom,
+  ) {
+    final blockedDomains = <String>{};
+    final exceptionDomains = <String>{};
+    final blockedSubstrings = <String>{};
+    final globalCosmetic = <String>{};
+    final domainCosmetic = <String, Set<String>>{};
+    var ruleCount = 0;
+
+    void parse(String raw) {
+      if (raw.isEmpty) return;
+      for (final rawLine in raw.split('\n')) {
+        if (ruleCount >= maxRulesPerList) break;
+        final line = rawLine.trim();
+        if (line.isEmpty || line.startsWith('!') || line.startsWith('[')) {
+          continue;
         }
-        continue;
-      }
 
-      // Exception rule: @@||example.com^
-      if (line.startsWith('@@||')) {
-        final domain = _extractRuleDomain(line.substring(4));
-        if (domain != null) _exceptionDomains.add(domain);
-        continue;
-      }
+        final cosmeticIdx = line.indexOf('##');
+        if (cosmeticIdx >= 0 && !line.contains('#@#')) {
+          final domainsPart = line.substring(0, cosmeticIdx).trim();
+          final selector = line.substring(cosmeticIdx + 2).trim();
+          if (selector.isEmpty) continue;
+          if (domainsPart.isEmpty) {
+            if (globalCosmetic.add(selector)) ruleCount++;
+          } else {
+            for (final d in domainsPart.split(',')) {
+              final clean = d.trim().toLowerCase();
+              if (clean.isEmpty || clean.startsWith('~')) continue;
+              if (domainCosmetic.putIfAbsent(clean, () => <String>{}).add(selector)) {
+                ruleCount++;
+              }
+            }
+          }
+          continue;
+        }
 
-      // Network domain rule: ||example.com^
-      if (line.startsWith('||')) {
-        final domain = _extractRuleDomain(line.substring(2));
-        if (domain != null) _blockedDomains.add(domain);
-        continue;
-      }
+        if (line.startsWith('@@||')) {
+          final domain = _extractRuleDomain(line.substring(4));
+          if (domain != null && exceptionDomains.add(domain)) ruleCount++;
+          continue;
+        }
 
-      // Plain path/substring pattern (ignore complex regexes/options)
-      if (!line.contains('\$') && line.length >= 4 && !line.startsWith('@@')) {
-        _blockedSubstrings.add(line.toLowerCase());
+        if (line.startsWith('||')) {
+          final domain = _extractRuleDomain(line.substring(2));
+          if (domain != null && blockedDomains.add(domain)) ruleCount++;
+          continue;
+        }
+
+        if (!line.contains('\$') && line.length >= 4 && !line.startsWith('@@')) {
+          if (blockedSubstrings.add(line.toLowerCase())) ruleCount++;
+        }
       }
     }
+
+    parse(builtIn);
+    parse(remote);
+    parse(custom);
+    return _CompiledUBlockTables(
+      blockedDomains: blockedDomains,
+      exceptionDomains: exceptionDomains,
+      blockedSubstrings: blockedSubstrings,
+      globalCosmetic: globalCosmetic,
+      domainCosmetic: domainCosmetic,
+    );
   }
 
-  String? _extractRuleDomain(String body) {
+  static String? _extractRuleDomain(String body) {
     final cleaned = body
         .split('^')
         .first
@@ -326,7 +391,9 @@ class UBlockEngine {
   }
 
   List<String> cosmeticSelectorsForHost(String host) {
-    final out = <String>[..._globalCosmeticSelectors];
+    final out = <String>[
+      ..._globalCosmeticSelectors.take(maxInjectedGlobalCosmetic),
+    ];
     var current = host.toLowerCase();
     while (current.isNotEmpty) {
       final list = _domainCosmeticSelectors[current];
@@ -339,15 +406,17 @@ class UBlockEngine {
   }
 
   /// Builds a lightweight JavaScript + CSS injection payload that enforces
-  /// uBlock network subresource blocking (`fetch`/`XHR`/`sendBeacon`/`script`)
+  /// uBlock network subresource blocking (`fetch`/`XHR`/`sendBeacon`)
   /// and cosmetic element hiding inside Android WebView.
   String buildWebViewShieldScript({
     required String pageHost,
     required bool cosmeticEnabled,
     required bool blockAnnoyances,
   }) {
-    final domainsJson = jsonEncode(_blockedDomains.toList());
-    final substringsJson = jsonEncode(_blockedSubstrings);
+    final domainsJson = _cachedDomainsJson ??=
+        jsonEncode(_blockedDomains.take(8000).toList());
+    final substringsJson = _cachedSubstringsJson ??=
+        jsonEncode(_blockedSubstrings.take(500).toList());
     final selectors = cosmeticEnabled
         ? cosmeticSelectorsForHost(pageHost)
             .where((s) => blockAnnoyances || !s.toLowerCase().contains('cookie'))
@@ -357,7 +426,6 @@ class UBlockEngine {
         ? ''
         : '${selectors.join(', ')} { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }';
     final cssJson = jsonEncode(cssRules);
-    final selectorsJson = jsonEncode(selectors);
 
     return '''
 (function() {
@@ -438,7 +506,7 @@ class UBlockEngine {
     };
   }
 
-  // 4. Inject cosmetic CSS stylesheet
+  // 4. Inject cosmetic CSS stylesheet (browser-native matching; zero JS DOM loop!)
   var cssText = $cssJson;
   if (cssText && document.head) {
     var style = document.getElementById('__athena_ublock_css');
@@ -450,10 +518,8 @@ class UBlockEngine {
     }
   }
 
-  // 5. Sweep dynamic ad iframes & cosmetic nodes
-  var cosmeticSelectors = $selectorsJson;
-  function sweepDom() {
-    var hiddenCount = 0;
+  // 5. Sweep dynamic ad iframes only (cosmetic rules are handled natively by CSS)
+  function sweepIframes() {
     try {
       var iframes = document.querySelectorAll('iframe[src]');
       for (var i = 0; i < iframes.length; i++) {
@@ -464,31 +530,18 @@ class UBlockEngine {
           reportBlocked('network', hit);
         }
       }
-      for (var j = 0; j < cosmeticSelectors.length; j++) {
-        var nodes = document.querySelectorAll(cosmeticSelectors[j]);
-        for (var k = 0; k < nodes.length; k++) {
-          if (!nodes[k].__athenaHidden) {
-            nodes[k].__athenaHidden = true;
-            nodes[k].style.setProperty('display', 'none', 'important');
-            hiddenCount++;
-          }
-        }
-      }
-      if (hiddenCount > 0) {
-        reportBlocked('cosmetic', hiddenCount + ' element(s)');
-      }
     } catch (e) {}
   }
 
-  sweepDom();
+  sweepIframes();
   if (window.MutationObserver && document.documentElement) {
     var timer = null;
     var observer = new MutationObserver(function() {
       if (timer) return;
       timer = setTimeout(function() {
         timer = null;
-        sweepDom();
-      }, 350);
+        sweepIframes();
+      }, 600);
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
   }
@@ -496,14 +549,46 @@ class UBlockEngine {
 ''';
   }
 
-  /// Fetches an external uBlock Origin / EasyList filter list text from [url].
-  static Future<String> fetchFilterListFromUrl(String url) async {
-    final res = await http
-        .get(Uri.parse(url.trim()))
-        .timeout(const Duration(seconds: 20));
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw Exception('Could not fetch filter list (HTTP ${res.statusCode})');
+  /// Fetches an external uBlock Origin / EasyList filter list text from [url],
+  /// enforcing a hard [maxRemoteListBytes] cap to avoid memory bloat.
+  static Future<String> fetchFilterListFromUrl(
+    String url, {
+    http.Client? client,
+  }) async {
+    final activeClient = client ?? http.Client();
+    final ownsClient = client == null;
+    try {
+      final res = await activeClient
+          .get(Uri.parse(url.trim()))
+          .timeout(const Duration(seconds: 20));
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw Exception('Could not fetch filter list (HTTP ${res.statusCode})');
+      }
+      if (res.bodyBytes.length > maxRemoteListBytes) {
+        return utf8.decode(
+          res.bodyBytes.sublist(0, maxRemoteListBytes),
+          allowMalformed: true,
+        );
+      }
+      return res.body;
+    } finally {
+      if (ownsClient) activeClient.close();
     }
-    return res.body;
   }
+}
+
+class _CompiledUBlockTables {
+  final Set<String> blockedDomains;
+  final Set<String> exceptionDomains;
+  final Set<String> blockedSubstrings;
+  final Set<String> globalCosmetic;
+  final Map<String, Set<String>> domainCosmetic;
+
+  const _CompiledUBlockTables({
+    required this.blockedDomains,
+    required this.exceptionDomains,
+    required this.blockedSubstrings,
+    required this.globalCosmetic,
+    required this.domainCosmetic,
+  });
 }

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 import 'package:http/http.dart' as http;
 
 class CustomJsonEndpointService {
@@ -184,7 +185,11 @@ class CustomJsonEndpointService {
         '(check Base URL, path template, or Extra Headers in Settings).',
       );
     }
-    return jsonDecode(response.body);
+    final bodyStr = response.body;
+    if (bodyStr.length >= 49152) {
+      return Isolate.run(() => jsonDecode(bodyStr));
+    }
+    return jsonDecode(bodyStr);
   }
 
   /// Safely parses user-provided headers in EITHER JSON object format
@@ -221,19 +226,20 @@ class CustomJsonEndpointService {
   static List<String> extractUrls(dynamic value, {String? baseUrl}) {
     final baseUri =
         (baseUrl != null && baseUrl.trim().isNotEmpty) ? Uri.tryParse(baseUrl.trim()) : null;
+    final seen = <String>{};
     final out = <String>[];
 
     void maybeAdd(String raw) {
       final trimmed = raw.trim();
       if (trimmed.isEmpty) return;
       if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-        if (!out.contains(trimmed)) out.add(trimmed);
+        if (seen.add(trimmed)) out.add(trimmed);
       } else if (trimmed.startsWith('//')) {
         final resolved = 'https:$trimmed';
-        if (!out.contains(resolved)) out.add(resolved);
+        if (seen.add(resolved)) out.add(resolved);
       } else if (trimmed.startsWith('/') && baseUri != null && baseUri.hasScheme) {
         final resolved = baseUri.resolve(trimmed).toString();
-        if (!out.contains(resolved)) out.add(resolved);
+        if (seen.add(resolved)) out.add(resolved);
       }
     }
 

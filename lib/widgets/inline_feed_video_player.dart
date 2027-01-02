@@ -8,10 +8,28 @@ import '../services/morphe_platform_channel.dart';
 import 'athena_resilient_image.dart';
 
 /// Global single-decoder coordinator ensuring at most ONE inline feed video
-/// holds an Android MediaCodec hardware decoder at any time. Eliminates video
-/// & GIF lag caused by ListView's cacheExtent pre-building multiple videos.
+/// holds an Android MediaCodec hardware decoder at any time, and guaranteeing
+/// ZERO decoders remain alive while the app is backgrounded, off-tab, or
+/// scrolled off-screen.
 class InlineVideoCoordinator {
   static _InlineFeedVideoPlayerState? _active;
+  static final Set<_InlineFeedVideoPlayerState> _registered = {};
+  static bool _isAppBackgrounded = false;
+  static bool _isFeedTabActive = true;
+  static Timer? _resumeSettleTimer;
+
+  static bool get canStartPlayback => !_isAppBackgrounded && _isFeedTabActive;
+
+  static void _register(_InlineFeedVideoPlayerState state) {
+    _registered.add(state);
+  }
+
+  static void _unregister(_InlineFeedVideoPlayerState state) {
+    _registered.remove(state);
+    if (_active == state) {
+      _active = null;
+    }
+  }
 
   static void _claim(_InlineFeedVideoPlayerState next) {
     if (_active != null && _active != next) {
@@ -26,18 +44,77 @@ class InlineVideoCoordinator {
     }
   }
 
+  /// Called on AppLifecycleState.inactive / hidden / paused.
+  /// Immediately releases any active MediaCodec hardware decoder and cancels
+  /// all pending visibility checks so Android never stalls on resume.
+  static void pauseForBackground() {
+    _isAppBackgrounded = true;
+    _resumeSettleTimer?.cancel();
+    _resumeSettleTimer = null;
+    for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
+      state._cancelTimers();
+    }
+    releaseAll();
+  }
+
+  /// Called on AppLifecycleState.resumed. Waits briefly for the Android
+  /// surface/swapchain to settle before allowing inline video playback again.
+  static void resumeFromBackground() {
+    _isAppBackgrounded = false;
+    _resumeSettleTimer?.cancel();
+    _resumeSettleTimer = Timer(const Duration(milliseconds: 280), () {
+      if (!canStartPlayback) return;
+      for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
+        state._scheduleVisibilityCheck(delayMs: 120);
+      }
+    });
+  }
+
+  /// Called when switching tabs in HomeShell so hidden feed videos never keep
+  /// decoding off-stage.
+  static void setFeedTabActive(bool active) {
+    if (_isFeedTabActive == active) return;
+    _isFeedTabActive = active;
+    if (!active) {
+      for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
+        state._cancelTimers();
+      }
+      releaseAll();
+    } else if (!_isAppBackgrounded) {
+      for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
+        state._scheduleVisibilityCheck(delayMs: 180);
+      }
+    }
+  }
+
   /// Releases any playing inline video immediately (e.g. when opening the
-  /// fullscreen MediaViewerScreen so Android doesn't run two decoders at once).
+  /// fullscreen MediaViewerScreen or InAppBrowserScreen).
   static void releaseAll() {
     _active?._releaseDecoder();
     _active = null;
   }
+
+  /// Called by scroll settle notifications to re-evaluate visible videos
+  /// without per-card background polling timers.
+  static void notifyScrollIdle() {
+    if (!canStartPlayback) return;
+    final active = _active;
+    if (active != null && (!active.mounted || !active._isOnScreen())) {
+      active._releaseDecoder();
+    }
+    for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
+      if (state.mounted && state._isOnScreen()) {
+        state._maybeStartInlineVideo();
+        break;
+      }
+    }
+  }
 }
 
 /// Smooth, single-decoder in-feed auto-muted video/GIF preview player:
-/// - Debounces initialization (280ms) and checks viewport visibility so fast
-///   scrolling allocates ZERO video decoders.
-/// - Releases previous inline decoders via [InlineVideoCoordinator].
+/// - Zero background polling timers (driven by initial mount + scroll settle).
+/// - Releases decoders immediately on scroll-off, tab switch, route push, and
+///   app backgrounding to prevent Android MediaCodec surface deadlocks.
 /// - Renders the static cached thumbnail immediately with zero layout shift.
 class InlineFeedVideoPlayer extends StatefulWidget {
   final AppState appState;
@@ -64,16 +141,30 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
   static DateTime? _cachedWifiAt;
 
   VideoPlayerController? _controller;
-  Timer? _visibilityTimer;
+  ScrollPosition? _scrollPosition;
+  Timer? _debounceTimer;
   bool _initialized = false;
   bool _starting = false;
   bool _muted = true;
   bool _autoplayAllowed = false;
+  int _initEpoch = 0;
 
   @override
   void initState() {
     super.initState();
+    InlineVideoCoordinator._register(this);
     _scheduleVisibilityCheck();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextPos = Scrollable.maybeOf(context)?.position;
+    if (nextPos != _scrollPosition) {
+      _scrollPosition?.isScrollingNotifier.removeListener(_onScrollingChanged);
+      _scrollPosition = nextPos;
+      _scrollPosition?.isScrollingNotifier.addListener(_onScrollingChanged);
+    }
   }
 
   @override
@@ -87,39 +178,53 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
 
   @override
   void dispose() {
-    _visibilityTimer?.cancel();
+    _scrollPosition?.isScrollingNotifier.removeListener(_onScrollingChanged);
+    _scrollPosition = null;
+    _cancelTimers();
+    InlineVideoCoordinator._unregister(this);
     _releaseDecoder(notifyUi: false);
     super.dispose();
   }
 
-  void _scheduleVisibilityCheck() {
-    _visibilityTimer?.cancel();
+  void _cancelTimers() {
+    _debounceTimer?.cancel();
+    _debounceTimer = null;
+  }
+
+  void _onScrollingChanged() {
+    if (!mounted) return;
+    final scrolling = _scrollPosition?.isScrollingNotifier.value ?? false;
+    if (scrolling) {
+      // Cancel pending start while user is actively flinging
+      _cancelTimers();
+      // If currently playing and scrolled off-screen, release immediately
+      if ((_initialized || _starting) && !_isOnScreen()) {
+        _releaseDecoder();
+      }
+      return;
+    }
+    // Scroll just settled: release if off-screen, or start if visible
+    if ((_initialized || _starting) && !_isOnScreen()) {
+      _releaseDecoder();
+    } else if (!_initialized && !_starting) {
+      _scheduleVisibilityCheck(delayMs: 160);
+    }
+  }
+
+  void _scheduleVisibilityCheck({int delayMs = 260}) {
+    _cancelTimers();
+    if (!InlineVideoCoordinator.canStartPlayback) return;
     if (widget.appState.inlineVideoAutoplay == InlineVideoAutoplay.off) return;
-    // Wait briefly so rapid scrolling never spawns decoders for off-screen cards
-    _visibilityTimer = Timer(const Duration(milliseconds: 280), () {
-      if (!mounted) return;
+    _debounceTimer = Timer(Duration(milliseconds: delayMs), () {
+      if (!mounted || !InlineVideoCoordinator.canStartPlayback) return;
       if (_isOnScreen()) {
         _maybeStartInlineVideo();
-      } else {
-        // Re-check gently once scrolled into view
-        _visibilityTimer = Timer.periodic(
-          const Duration(milliseconds: 450),
-          (t) {
-            if (!mounted) {
-              t.cancel();
-              return;
-            }
-            if (_isOnScreen()) {
-              t.cancel();
-              _maybeStartInlineVideo();
-            }
-          },
-        );
       }
     });
   }
 
   bool _isOnScreen() {
+    if (!mounted) return false;
     final renderObj = context.findRenderObject();
     if (renderObj is! RenderBox || !renderObj.hasSize || !renderObj.attached) {
       return false;
@@ -128,21 +233,25 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
     final bottomRight = renderObj.localToGlobal(
       Offset(renderObj.size.width, renderObj.size.height),
     );
-    final screenH = MediaQuery.of(context).size.height;
+    final screenH = MediaQuery.sizeOf(context).height;
     final visibleTop = topLeft.dy.clamp(0.0, screenH);
     final visibleBottom = bottomRight.dy.clamp(0.0, screenH);
     final visibleHeight = visibleBottom - visibleTop;
-    // Require at least 45% of the video card to be inside the visible viewport
     return visibleHeight >= renderObj.size.height * 0.45;
   }
 
   void _releaseDecoder({bool notifyUi = true}) {
+    _initEpoch++;
     InlineVideoCoordinator._release(this);
     final c = _controller;
     _controller = null;
     _initialized = false;
     _starting = false;
-    c?.dispose();
+    if (c != null) {
+      // Best-effort pause before dispose to quiet ExoPlayer surface callbacks
+      unawaited(c.pause().catchError((_) {}));
+      unawaited(c.dispose().catchError((_) {}));
+    }
     if (notifyUi && mounted) {
       setState(() {});
     }
@@ -163,19 +272,27 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
 
   Future<void> _maybeStartInlineVideo() async {
     if (_initialized || _starting || !mounted) return;
+    if (!InlineVideoCoordinator.canStartPlayback) return;
     final mode = widget.appState.inlineVideoAutoplay;
     if (mode == InlineVideoAutoplay.off) return;
 
     final allowed =
         mode == InlineVideoAutoplay.always || await _checkWifiCached();
-    if (!allowed || !mounted || !_isOnScreen()) return;
+    if (!allowed ||
+        !mounted ||
+        !InlineVideoCoordinator.canStartPlayback ||
+        !_isOnScreen()) {
+      return;
+    }
 
+    final epoch = ++_initEpoch;
     _starting = true;
     setState(() => _autoplayAllowed = true);
     InlineVideoCoordinator._claim(this);
 
+    VideoPlayerController? ctrl;
     try {
-      final ctrl = VideoPlayerController.networkUrl(
+      ctrl = VideoPlayerController.networkUrl(
         Uri.parse(widget.videoUrl),
         httpHeaders: {
           'User-Agent': widget.appState.spoofConfig.userAgent,
@@ -184,21 +301,36 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
       );
       _controller = ctrl;
       await ctrl.initialize();
-      if (!mounted || _controller != ctrl) {
-        ctrl.dispose();
+      // Guard against release, unmount, or backgrounding during initialize()
+      if (!mounted ||
+          epoch != _initEpoch ||
+          _controller != ctrl ||
+          !InlineVideoCoordinator.canStartPlayback ||
+          !_isOnScreen()) {
+        if (_controller == ctrl) {
+          _releaseDecoder(notifyUi: mounted);
+        }
         return;
       }
       await ctrl.setLooping(true);
       await ctrl.setVolume(0.0);
       await ctrl.play();
-      if (mounted) {
-        setState(() {
-          _initialized = true;
-          _starting = false;
-        });
+      if (!mounted || epoch != _initEpoch || _controller != ctrl) {
+        if (_controller == ctrl) {
+          _releaseDecoder(notifyUi: mounted);
+        }
+        return;
       }
+      setState(() {
+        _initialized = true;
+        _starting = false;
+      });
     } catch (_) {
-      _releaseDecoder();
+      if (_controller == ctrl) {
+        _releaseDecoder();
+      } else if (ctrl != null) {
+        unawaited(ctrl.dispose().catchError((_) {}));
+      }
     }
   }
 
@@ -235,6 +367,7 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
               candidateUrls: widget.posterCandidates,
               enableWaybackFallback: widget.enableWaybackFallback,
               memCacheWidth: 960,
+              memCacheHeight: 1440,
               fit: BoxFit.cover,
             ),
 

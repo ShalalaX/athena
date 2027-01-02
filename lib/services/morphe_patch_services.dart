@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -103,10 +104,8 @@ class CodeBlockNormalizer {
   static final RegExp _malformedParenMarkdownLink = RegExp(
     r'\[([^\]]+)\]\((https?://[^\s)]+\([^\s)]+\)[^\s)]*)\)',
   );
-  static final RegExp _bareParenUrlWithTrailingClose = RegExp(
-    r'(https?://[^\s<>\]]+\([^\s<>\]]+)\)',
-  );
   static final RegExp _malformedTripleFenceClose = RegExp(r'\n``\s*$', multiLine: true);
+  static final RegExp _inlineFenceOpen = RegExp(r'([^\n])```([a-zA-Z0-9_+.\-]*)\n');
 
   /// Normalizes Reddit markdown before parsing so fenced code blocks and
   /// parenthesized URLs (e.g., Wikipedia links) render intact.
@@ -120,29 +119,22 @@ class CodeBlockNormalizer {
     }
 
     // Ensure fenced code blocks start and end on clean line boundaries
-    out = out.replaceAllMapped(
-      RegExp(r'([^\n])```([a-zA-Z0-9_+.\-]*)\n'),
-      (m) => '${m.group(1)}\n```${m.group(2)}\n',
-    );
+    if (out.contains('```')) {
+      out = out.replaceAllMapped(
+        _inlineFenceOpen,
+        (m) => '${m.group(1)}\n```${m.group(2)}\n',
+      );
+    }
 
     // Fix markdown links whose target URL contains balanced parentheses
-    out = out.replaceAllMapped(_malformedParenMarkdownLink, (m) {
-      final label = m.group(1)!;
-      final url = m.group(2)!;
-      final encoded = url.replaceAll('(', '%28').replaceAll(')', '%29');
-      return '[$label]($encoded)';
-    });
-
-    // Repair bare URLs that had unbalanced opening paren before closing paren
-    out = out.replaceAllMapped(_bareParenUrlWithTrailingClose, (m) {
-      final full = m.group(0)!;
-      final opens = '('.allMatches(full).length;
-      final closes = ')'.allMatches(full).length;
-      if (opens == closes) {
-        return full;
-      }
-      return full;
-    });
+    if (out.contains('](')) {
+      out = out.replaceAllMapped(_malformedParenMarkdownLink, (m) {
+        final label = m.group(1)!;
+        final url = m.group(2)!;
+        final encoded = url.replaceAll('(', '%28').replaceAll(')', '%29');
+        return '[$label]($encoded)';
+      });
+    }
 
     return out;
   }
@@ -450,6 +442,8 @@ class ArcticShiftService {
           ),
           depth: 0,
           isRestoredFromArchive: true,
+          mediaMetadata:
+              RedditMediaMetadataItem.parseMap(item['media_metadata']),
           subreddit: sub.isNotEmpty ? sub : null,
           linkId: linkId,
           permalink: permalink,
@@ -569,12 +563,21 @@ class WaybackMachineService {
   static const String cdxSearchEndpoint =
       'https://web.archive.org/cdx/search/cdx';
   static const Duration cdxTimeout = Duration(seconds: 10);
-  static const Duration profileSearchTimeout = Duration(seconds: 25);
+  static const Duration profileSearchTimeout = Duration(seconds: 15);
   static const Duration failureCooldown = Duration(seconds: 60);
+  static const int _maxCacheEntries = 500;
 
   final http.Client _http;
   final Map<String, String> _cache = {};
   DateTime? _lastFailure;
+
+  void _cachePut(String key, String value) {
+    _cache.remove(key);
+    _cache[key] = value;
+    while (_cache.length > _maxCacheEntries) {
+      _cache.remove(_cache.keys.first);
+    }
+  }
 
   WaybackMachineService({http.Client? client})
       : _http = client ?? http.Client();
@@ -603,46 +606,57 @@ class WaybackMachineService {
     final seen = <String>{};
     final snapshots = <WaybackProfileSnapshot>[];
 
-    for (final target in queries) {
-      try {
-        final uri = Uri.parse(cdxSearchEndpoint).replace(
-          queryParameters: {
-            'url': '$target*',
-            'output': 'json',
-            'fl': 'timestamp,original,statuscode,mimetype',
-            'filter': 'statuscode:200',
-            'collapse': 'digest',
-            'limit': '$limit',
-          },
-        );
-        final res = await _http
-            .get(uri, headers: {'Accept': 'application/json'})
-            .timeout(profileSearchTimeout);
-        if (res.statusCode < 200 || res.statusCode >= 300) continue;
-        final decoded = jsonDecode(res.body);
-        if (decoded is! List || decoded.length < 2) continue;
-
-        for (var i = 1; i < decoded.length; i++) {
-          final row = decoded[i];
-          if (row is! List || row.length < 4) continue;
-          final ts = row[0].toString();
-          final orig = row[1].toString();
-          final status = row[2].toString();
-          final mime = row[3].toString();
-          final dedupKey = '$ts|$orig';
-          if (seen.add(dedupKey)) {
-            snapshots.add(
+    // Run CDX lookups in parallel instead of sequentially (cuts worst-case wait 3x)
+    final batches = await Future.wait(
+      queries.map((target) async {
+        try {
+          final uri = Uri.parse(cdxSearchEndpoint).replace(
+            queryParameters: {
+              'url': '$target*',
+              'output': 'json',
+              'fl': 'timestamp,original,statuscode,mimetype',
+              'filter': 'statuscode:200',
+              'collapse': 'digest',
+              'limit': '$limit',
+            },
+          );
+          final res = await _http
+              .get(uri, headers: {'Accept': 'application/json'})
+              .timeout(profileSearchTimeout);
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            return const <WaybackProfileSnapshot>[];
+          }
+          final decoded = jsonDecode(res.body);
+          if (decoded is! List || decoded.length < 2) {
+            return const <WaybackProfileSnapshot>[];
+          }
+          final out = <WaybackProfileSnapshot>[];
+          for (var i = 1; i < decoded.length; i++) {
+            final row = decoded[i];
+            if (row is! List || row.length < 4) continue;
+            out.add(
               WaybackProfileSnapshot(
-                timestamp: ts,
-                originalUrl: orig,
-                statusCode: status,
-                mimeType: mime,
+                timestamp: row[0].toString(),
+                originalUrl: row[1].toString(),
+                statusCode: row[2].toString(),
+                mimeType: row[3].toString(),
               ),
             );
           }
+          return out;
+        } catch (_) {
+          return const <WaybackProfileSnapshot>[];
         }
-        if (snapshots.length >= limit) break;
-      } catch (_) {}
+      }),
+    );
+
+    for (final batch in batches) {
+      for (final snap in batch) {
+        final dedupKey = '${snap.timestamp}|${snap.originalUrl}';
+        if (seen.add(dedupKey)) {
+          snapshots.add(snap);
+        }
+      }
     }
 
     snapshots.sort((a, b) => b.timestamp.compareTo(a.timestamp));
@@ -810,11 +824,11 @@ class WaybackMachineService {
       final decoded = jsonDecode(res.body);
       final timestamp = pickTimestamp(decoded);
       if (timestamp == null) {
-        _cache[contentUrl] = '';
+        _cachePut(contentUrl, '');
         return null;
       }
       final archivedUrl = 'https://web.archive.org/web/${timestamp}if_/$contentUrl';
-      _cache[contentUrl] = archivedUrl;
+      _cachePut(contentUrl, archivedUrl);
       return archivedUrl;
     } catch (_) {
       _lastFailure = DateTime.now();
@@ -863,16 +877,29 @@ class RedgifsService {
   String? _cachedToken;
   DateTime? _cachedAt;
   String _cachedUa = '';
+  Future<String?>? _tokenInFlight;
+  final Map<String, String> _resolvedUrlCache = {};
+  static const int _maxUrlCache = 200;
 
   RedgifsService({http.Client? client}) : _http = client ?? http.Client();
 
-  Future<String?> _getToken(String userAgent) async {
+  Future<String?> _getToken(String userAgent) {
     if (_cachedToken != null &&
         _cachedAt != null &&
         _cachedUa == userAgent &&
         DateTime.now().difference(_cachedAt!) < _expiry) {
-      return _cachedToken;
+      return Future.value(_cachedToken);
     }
+    if (_tokenInFlight != null) return _tokenInFlight!;
+    final future = _fetchTempToken(userAgent);
+    _tokenInFlight = future;
+    future.whenComplete(() {
+      if (identical(_tokenInFlight, future)) _tokenInFlight = null;
+    });
+    return future;
+  }
+
+  Future<String?> _fetchTempToken(String userAgent) async {
     try {
       final res = await _http.get(
         Uri.parse(_tempAuthUrl),
@@ -910,6 +937,8 @@ class RedgifsService {
   }) async {
     final id = extractId(redgifsUrl);
     if (id == null) return null;
+    final cached = _resolvedUrlCache[id];
+    if (cached != null) return cached;
     final token = await _getToken(userAgent);
     if (token == null) return null;
     try {
@@ -925,7 +954,14 @@ class RedgifsService {
       final json = jsonDecode(res.body) as Map<String, dynamic>;
       final gif = json['gif'] as Map<String, dynamic>?;
       final urls = gif?['urls'] as Map<String, dynamic>?;
-      return (urls?['hd'] as String?) ?? (urls?['sd'] as String?);
+      final direct = (urls?['hd'] as String?) ?? (urls?['sd'] as String?);
+      if (direct != null && direct.isNotEmpty) {
+        _resolvedUrlCache[id] = direct;
+        while (_resolvedUrlCache.length > _maxUrlCache) {
+          _resolvedUrlCache.remove(_resolvedUrlCache.keys.first);
+        }
+      }
+      return direct;
     } catch (_) {
       return null;
     }
@@ -934,14 +970,35 @@ class RedgifsService {
 
 /// Port of `Fix slow Giphy loading` + inline Giphy preview URL extractor.
 class GiphyResolverService {
-  static final RegExp _giphyIdRegex = RegExp(
-    r'giphy\.com/(?:gifs/(?:[a-zA-Z0-9-]+-)?|media/|embed/)([a-zA-Z0-9]+)',
+  // Matches:
+  // - media.giphy.com/media/v1.<trackingToken>/<id>/giphy.gif
+  // - i.giphy.com/media/<id>/giphy.gif
+  // - i.giphy.com/<id>.gif
+  // - giphy.com/gifs/<slug>-<id> or giphy.com/embed/<id>
+  static final RegExp _giphyV1MediaRegex = RegExp(
+    r'giphy\.com/media/v1\.[^/]+/([a-zA-Z0-9_-]+)',
+    caseSensitive: false,
+  );
+  static final RegExp _giphyMediaRegex = RegExp(
+    r'giphy\.com/(?:gifs/(?:[a-zA-Z0-9_-]+-)?|media/|embed/)([a-zA-Z0-9_-]+)',
+    caseSensitive: false,
+  );
+  static final RegExp _giphyRootFileRegex = RegExp(
+    r'i\.giphy\.com/([a-zA-Z0-9_-]+)\.(?:gif|mp4|webp)',
     caseSensitive: false,
   );
 
   static String? extractId(String url) {
-    final match = _giphyIdRegex.firstMatch(url);
-    return match?.group(1);
+    final v1 = _giphyV1MediaRegex.firstMatch(url);
+    if (v1 != null) return v1.group(1);
+    final root = _giphyRootFileRegex.firstMatch(url);
+    if (root != null) return root.group(1);
+    final match = _giphyMediaRegex.firstMatch(url);
+    final candidate = match?.group(1);
+    if (candidate == null || candidate.toLowerCase().startsWith('v1')) {
+      return null;
+    }
+    return candidate;
   }
 
   /// Directly builds Giphy's MP4 URL without waiting for Giphy API roundtrips.
@@ -955,6 +1012,30 @@ class GiphyResolverService {
     final id = extractId(url);
     if (id == null) return null;
     return 'https://i.giphy.com/media/$id/giphy.gif';
+  }
+
+  /// Returns an ordered fallback chain of Giphy GIF URLs for a Giphy ID or URL.
+  static List<String> candidateGifUrls(String idOrUrl) {
+    final out = <String>[];
+    void add(String? u) {
+      if (u != null && u.startsWith('http') && !out.contains(u)) out.add(u);
+    }
+
+    final isUrl = idOrUrl.startsWith('http');
+    final id = isUrl ? extractId(idOrUrl) : idOrUrl.trim();
+    if (isUrl) {
+      final path = (Uri.tryParse(idOrUrl)?.path ?? '').toLowerCase();
+      if (path.endsWith('.gif') || path.endsWith('.webp')) {
+        add(idOrUrl);
+      }
+    }
+    if (id != null && id.isNotEmpty) {
+      add('https://i.giphy.com/media/$id/giphy.gif');
+      add('https://media.giphy.com/media/$id/giphy.gif');
+      add('https://media0.giphy.com/media/$id/giphy.gif');
+      add('https://i.giphy.com/$id.gif');
+    }
+    return out;
   }
 }
 
@@ -973,16 +1054,23 @@ class SLinkResolverService {
 
   Future<String> resolve(String url, {required String userAgent}) async {
     if (!isSLink(url)) return url;
+    http.StreamedResponse? streamed;
     try {
       final request = http.Request('GET', Uri.parse(url))
         ..followRedirects = false
         ..headers['User-Agent'] = userAgent;
-      final streamed = await _http.send(request).timeout(const Duration(seconds: 8));
+      streamed = await _http.send(request).timeout(const Duration(seconds: 8));
       final location = streamed.headers['location'];
       if (location != null && location.isNotEmpty) {
         return Uri.parse(url).resolve(location).toString();
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      // Drain/close response stream immediately so IOClient never leaks a socket
+      if (streamed != null) {
+        unawaited(streamed.stream.drain<void>().catchError((_) {}));
+      }
+    }
     return url;
   }
 }
@@ -1188,30 +1276,49 @@ class MediaDownloadService {
       downloadsDir.createSync(recursive: true);
     }
 
-    final response = await _http
-        .get(Uri.parse(downloadUrl), headers: {'User-Agent': userAgent})
-        .timeout(const Duration(seconds: 30));
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception('Download failed (HTTP ${response.statusCode})');
+    // Stream download directly to disk instead of buffering full video in RAM
+    final req = http.Request('GET', Uri.parse(downloadUrl))
+      ..headers['User-Agent'] = userAgent;
+    final streamed = await _http.send(req).timeout(const Duration(seconds: 30));
+    if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+      unawaited(streamed.stream.drain<void>().catchError((_) {}));
+      throw Exception('Download failed (HTTP ${streamed.statusCode})');
     }
 
-    final ext = _guessExtension(downloadUrl, response.headers['content-type']);
+    final ext = _guessExtension(downloadUrl, streamed.headers['content-type']);
     final safePrefix =
         filenamePrefix.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
     final stamp = DateTime.now().millisecondsSinceEpoch;
     final outFile = File('${downloadsDir.path}/${safePrefix}_$stamp.$ext');
-    await outFile.writeAsBytes(response.bodyBytes);
+    final sink = outFile.openWrite();
+    try {
+      await streamed.stream
+          .timeout(const Duration(seconds: 60))
+          .pipe(sink);
+    } finally {
+      await sink.close();
+    }
 
-    // If a separate DASH audio track exists, save it alongside so audio is preserved.
+    // If a separate DASH audio track exists, stream it alongside so audio is preserved.
     if (audioTrackUrl != null) {
       try {
-        final audioRes = await _http
-            .get(Uri.parse(audioTrackUrl), headers: {'User-Agent': userAgent})
-            .timeout(const Duration(seconds: 20));
-        if (audioRes.statusCode >= 200 && audioRes.statusCode < 300) {
+        final audioReq = http.Request('GET', Uri.parse(audioTrackUrl))
+          ..headers['User-Agent'] = userAgent;
+        final audioStreamed =
+            await _http.send(audioReq).timeout(const Duration(seconds: 20));
+        if (audioStreamed.statusCode >= 200 && audioStreamed.statusCode < 300) {
           final audioFile =
               File('${downloadsDir.path}/${safePrefix}_${stamp}_audio.mp4');
-          await audioFile.writeAsBytes(audioRes.bodyBytes);
+          final audioSink = audioFile.openWrite();
+          try {
+            await audioStreamed.stream
+                .timeout(const Duration(seconds: 40))
+                .pipe(audioSink);
+          } finally {
+            await audioSink.close();
+          }
+        } else {
+          unawaited(audioStreamed.stream.drain<void>().catchError((_) {}));
         }
       } catch (_) {}
     }
@@ -1275,7 +1382,9 @@ class ImageUploadService {
       ..files.add(await http.MultipartFile.fromPath('image', file.path));
 
     final streamed = await _http.send(request).timeout(const Duration(seconds: 60));
-    final body = await streamed.stream.bytesToString();
+    final body = await streamed.stream
+        .bytesToString()
+        .timeout(const Duration(seconds: 30));
     final json = jsonDecode(body) as Map<String, dynamic>;
     final data = json['data'] as Map<String, dynamic>?;
     final url = (data?['url'] as String?) ?? '';
@@ -1305,7 +1414,9 @@ class ImageUploadService {
       ..files.add(await http.MultipartFile.fromPath('image', file.path));
 
     final streamed = await _http.send(request).timeout(const Duration(seconds: 60));
-    final body = await streamed.stream.bytesToString();
+    final body = await streamed.stream
+        .bytesToString()
+        .timeout(const Duration(seconds: 30));
     final json = jsonDecode(body) as Map<String, dynamic>;
     final data = json['data'] as Map<String, dynamic>?;
     final link = (data?['link'] as String?) ?? '';

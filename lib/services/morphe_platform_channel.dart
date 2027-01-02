@@ -6,7 +6,11 @@ import 'package:flutter/services.dart';
 class MorphePlatformChannel {
   static const MethodChannel _channel = MethodChannel('dev.athena.athena/morphe');
 
-  static void setDeepLinkHandler(void Function(String uri) onDeepLink) {
+  static void setDeepLinkHandler(void Function(String uri)? onDeepLink) {
+    if (onDeepLink == null) {
+      _channel.setMethodCallHandler(null);
+      return;
+    }
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'onDeepLink' && call.arguments is String) {
         onDeepLink(call.arguments as String);

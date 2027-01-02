@@ -165,21 +165,6 @@ class CommentTile extends StatelessWidget {
                 );
               },
             ),
-            if (onOpenParentPost != null)
-              ListTile(
-                leading: Icon(Icons.article_outlined, color: palette.accent),
-                title: const Text(
-                  'View parent post',
-                  style: TextStyle(fontWeight: FontWeight.w700),
-                ),
-                subtitle: comment.subreddit != null
-                    ? Text('r/${comment.subreddit}')
-                    : null,
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  onOpenParentPost!();
-                },
-              ),
             if (hasValidAuthor)
               ListTile(
                 leading: const Icon(Icons.person_off_outlined),
@@ -208,115 +193,112 @@ class CommentTile extends StatelessWidget {
     final upvoteColor =
         appState.voteArrowsUseAccent ? palette.accent : palette.upvote;
 
-    return Dismissible(
-      key: ValueKey('comment_swipe_${comment.id}'),
-      confirmDismiss: (direction) async {
-        HapticFeedback.lightImpact();
-        if (direction == DismissDirection.startToEnd) {
-          onUpvote();
-        } else {
-          onReply();
-        }
-        return false;
-      },
-      background: Container(
-        color: upvoteColor.withValues(alpha: 0.2),
-        alignment: Alignment.centerLeft,
-        padding: const EdgeInsets.symmetric(horizontal: 20),
-        child: Icon(Icons.arrow_upward_rounded, color: upvoteColor),
-      ),
-      secondaryBackground: Container(
-        color: palette.accent.withValues(alpha: 0.2),
-        alignment: Alignment.centerRight,
-        padding: const EdgeInsets.symmetric(horizontal: 20),
-        child: Icon(Icons.reply_rounded, color: palette.accent),
-      ),
-      child: InkWell(
-        onTap: onOpenParentPost ?? onToggleCollapse,
-        onLongPress: () {
-          if (comment.depth > 0 && onCollapseToRoot != null) {
-            HapticFeedback.mediumImpact();
-            onCollapseToRoot!();
+    return RepaintBoundary(
+      child: Dismissible(
+        key: ValueKey('comment_swipe_${comment.id}'),
+        confirmDismiss: (direction) async {
+          HapticFeedback.lightImpact();
+          if (direction == DismissDirection.startToEnd) {
+            onUpvote();
           } else {
-            _openCommentMenu(context);
+            onReply();
           }
+          return false;
         },
-        child: Container(
-          color: highlighted
-              ? palette.accent.withValues(alpha: 0.12)
-              : palette.card,
-          padding: EdgeInsets.fromLTRB(12 + leftIndent, 10, 10, 10),
-          child: IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (comment.depth > 0)
-                  Container(
-                    width: 2.5,
-                    margin: const EdgeInsets.only(right: 10),
-                    decoration: BoxDecoration(
-                      color: depthColor,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (showContextHeader &&
-                          (comment.subreddit != null ||
-                              comment.linkTitle != null ||
-                              onOpenParentPost != null)) ...[
-                        _buildContextHeader(palette),
-                        const SizedBox(height: 5),
-                      ],
-                      _buildMetaRow(context, palette, upvoteColor),
-                      if (!collapsed) ...[
-                        const SizedBox(height: 6),
-                        RedditMarkdownView(
-                          text: comment.body,
-                          appState: appState,
-                          onOpenUrl: onOpenUrl,
-                        ),
-                        if (comment.isDeletedOrRemoved &&
-                            !comment.isRestoredFromArchive &&
-                            onTapRevealDeleted != null) ...[
-                          const SizedBox(height: 6),
-                          InkWell(
-                            onTap: onTapRevealDeleted,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.restore_page_outlined,
-                                    size: 15, color: palette.accent),
-                                const SizedBox(width: 4),
-                                Text(
-                                  'Check Arctic Shift archive',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: palette.accent,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ] else if (hiddenChildCount > 0) ...[
-                        const SizedBox(height: 4),
-                        Text(
-                          '+ $hiddenChildCount collapsed replies',
-                          style: TextStyle(
-                            color: palette.accent,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
+        background: Container(
+          color: upvoteColor.withValues(alpha: 0.2),
+          alignment: Alignment.centerLeft,
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          child: Icon(Icons.arrow_upward_rounded, color: upvoteColor),
+        ),
+        secondaryBackground: Container(
+          color: palette.accent.withValues(alpha: 0.2),
+          alignment: Alignment.centerRight,
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          child: Icon(Icons.reply_rounded, color: palette.accent),
+        ),
+        child: InkWell(
+          onTap: onOpenParentPost ?? onToggleCollapse,
+          onLongPress: () {
+            if (comment.depth > 0 && onCollapseToRoot != null) {
+              HapticFeedback.mediumImpact();
+              onCollapseToRoot!();
+            } else {
+              _openCommentMenu(context);
+            }
+          },
+          child: Container(
+            color: highlighted
+                ? palette.accent.withValues(alpha: 0.12)
+                : palette.card,
+            padding: EdgeInsets.fromLTRB(12 + leftIndent, 10, 10, 10),
+            child: DecoratedBox(
+              decoration: comment.depth > 0
+                  ? BoxDecoration(
+                      border: Border(
+                        left: BorderSide(color: depthColor, width: 2.5),
+                      ),
+                    )
+                  : const BoxDecoration(),
+              child: Padding(
+                padding: EdgeInsets.only(left: comment.depth > 0 ? 10 : 0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (showContextHeader &&
+                        (comment.subreddit != null ||
+                            comment.linkTitle != null ||
+                            onOpenParentPost != null)) ...[
+                      _buildContextHeader(palette),
+                      const SizedBox(height: 5),
                     ],
-                  ),
+                    _buildMetaRow(context, palette, upvoteColor),
+                    if (!collapsed) ...[
+                      const SizedBox(height: 6),
+                      RedditMarkdownView(
+                        text: comment.body,
+                        mediaMetadata: comment.mediaMetadata,
+                        appState: appState,
+                        onOpenUrl: onOpenUrl,
+                      ),
+                      if (comment.isDeletedOrRemoved &&
+                          !comment.isRestoredFromArchive &&
+                          onTapRevealDeleted != null) ...[
+                        const SizedBox(height: 6),
+                        InkWell(
+                          onTap: onTapRevealDeleted,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.restore_page_outlined,
+                                  size: 15, color: palette.accent),
+                              const SizedBox(width: 4),
+                              Text(
+                                'Check Arctic Shift archive',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: palette.accent,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ] else if (hiddenChildCount > 0) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        '+ $hiddenChildCount collapsed replies',
+                        style: TextStyle(
+                          color: palette.accent,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
         ),

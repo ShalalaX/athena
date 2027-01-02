@@ -12,6 +12,7 @@ import android.view.Display
 import androidx.core.app.NotificationCompat
 import androidx.core.view.WindowCompat
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.RenderMode
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
@@ -24,6 +25,13 @@ class MainActivity : FlutterActivity() {
 
     private var methodChannel: MethodChannel? = null
     private var initialDeepLink: String? = null
+    private var pendingResumeDeepLink: String? = null
+    private var isActivityResumed: Boolean = false
+
+    // Use FlutterTextureView instead of FlutterSurfaceView to eliminate Android
+    // SurfaceView/SurfaceControl black-screen & swapchain deadlocks on resume
+    // when combined with ExoPlayer MediaCodec surfaces and Chromium WebViews.
+    override fun getRenderMode(): RenderMode = RenderMode.texture
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Android 15+ edge-to-edge compatibility (Morphe navigation bar inset fix)
@@ -33,11 +41,44 @@ class MainActivity : FlutterActivity() {
         ensureNotificationChannels()
     }
 
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+        val pending = pendingResumeDeepLink
+        if (pending != null) {
+            pendingResumeDeepLink = null
+            window.decorView.post {
+                methodChannel?.invokeMethod("onDeepLink", pending)
+            }
+        }
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         val uri = intent.dataString ?: return
-        methodChannel?.invokeMethod("onDeepLink", uri)
+        if (methodChannel == null) {
+            initialDeepLink = uri
+            return
+        }
+        if (isActivityResumed) {
+            window.decorView.post {
+                methodChannel?.invokeMethod("onDeepLink", uri)
+            }
+        } else {
+            pendingResumeDeepLink = uri
+        }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        methodChannel?.setMethodCallHandler(null)
+        methodChannel = null
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -95,6 +136,7 @@ class MainActivity : FlutterActivity() {
         val params = window.attributes
         if (!enabled) {
             params.preferredDisplayModeId = 0
+            params.preferredRefreshRate = 0f
             window.attributes = params
             return 60.0
         }
@@ -106,13 +148,21 @@ class MainActivity : FlutterActivity() {
             windowManager.defaultDisplay
         }
 
-        val bestMode = currentDisplay?.supportedModes?.maxByOrNull { it.refreshRate }
-        if (bestMode != null) {
-            params.preferredDisplayModeId = bestMode.modeId
-            window.attributes = params
-            return bestMode.refreshRate.toDouble()
-        }
-        return 60.0
+        val activeMode = currentDisplay?.mode
+        val maxHz = currentDisplay?.supportedModes
+            ?.filter {
+                activeMode == null ||
+                    (it.physicalWidth == activeMode.physicalWidth &&
+                        it.physicalHeight == activeMode.physicalHeight)
+            }
+            ?.maxOfOrNull { it.refreshRate } ?: 60f
+
+        // Use preferredRefreshRate rather than preferredDisplayModeId so SurfaceFlinger
+        // performs a seamless refresh switch without tearing down the display pipeline.
+        params.preferredDisplayModeId = 0
+        params.preferredRefreshRate = maxHz
+        window.attributes = params
+        return maxHz.toDouble()
     }
 
     private fun ensureNotificationChannels() {

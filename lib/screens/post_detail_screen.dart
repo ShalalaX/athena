@@ -1,8 +1,6 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -42,19 +40,13 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
 
   RedditPost? _post;
   List<RedditComment> _comments = [];
+  List<_FlattenedComment> _flatComments = const [];
   bool _loading = true;
   String? _error;
   String _commentSort = 'best';
   final Set<String> _collapsedIds = {};
-  bool _fabVisible = true;
-  int _lastTopLevelJumpIndex = -1;
   bool _showFindBar = false;
   String _findQuery = '';
-
-  // Draggable Comment Jump FAB state
-  late bool _jumpFabOnLeft;
-  late double _jumpFabBottomOffset;
-  Offset? _activeFabDragOffset; // (leftPx, bottomPx) while dragging
 
   Future<void> _openCommentSortPicker() async {
     final picked = await showAthenaSortSheet(
@@ -74,12 +66,9 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
   void initState() {
     super.initState();
     _post = widget.initialPost;
-    _jumpFabOnLeft = widget.appState.jumpFabOnLeft;
-    _jumpFabBottomOffset = widget.appState.jumpFabBottomOffset;
     if (_post != null) {
       widget.appState.markPostRead(_post!);
     }
-    _scrollController.addListener(_handleScroll);
     _loadComments();
   }
 
@@ -89,8 +78,8 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
     if (oldWidget.permalink != widget.permalink) {
       _post = widget.initialPost;
       _comments = [];
+      _flatComments = const [];
       _collapsedIds.clear();
-      _lastTopLevelJumpIndex = -1;
       _loadComments();
     }
   }
@@ -102,14 +91,8 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
     super.dispose();
   }
 
-  void _handleScroll() {
-    if (!widget.appState.morphe.fabNestedScrollClearance) return;
-    final dir = _scrollController.position.userScrollDirection;
-    if (dir == ScrollDirection.reverse && _fabVisible) {
-      setState(() => _fabVisible = false);
-    } else if (dir == ScrollDirection.forward && !_fabVisible) {
-      setState(() => _fabVisible = true);
-    }
+  void _rebuildFlatComments() {
+    _flatComments = _flattenComments();
   }
 
   Future<void> _loadComments() async {
@@ -141,6 +124,7 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
       setState(() {
         _post = loadedPost;
         _comments = result.comments;
+        _rebuildFlatComments();
         _loading = false;
       });
     } catch (e) {
@@ -190,29 +174,6 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
     return out;
   }
 
-  void _jumpToNextParentComment(List<_FlattenedComment> flat) {
-    final topIndices = <int>[];
-    for (var i = 0; i < flat.length; i++) {
-      if (flat[i].comment.depth == 0) topIndices.add(i);
-    }
-    if (topIndices.isEmpty) return;
-
-    final nextIdx = topIndices.firstWhere(
-      (idx) => idx > _lastTopLevelJumpIndex,
-      orElse: () => topIndices.first,
-    );
-    _lastTopLevelJumpIndex = nextIdx;
-    final approxOffset = (260.0 + nextIdx * 92.0).clamp(
-      0.0,
-      _scrollController.position.maxScrollExtent,
-    );
-    _scrollController.animateTo(
-      approxOffset,
-      duration: const Duration(milliseconds: 280),
-      curve: Curves.easeOutCubic,
-    );
-  }
-
   void _openAuthorProfile(String author) {
     if (author == '[deleted]' || author == '[removed]') return;
     Navigator.of(context).push(
@@ -238,6 +199,7 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
     }
     final newBody = (entry['body'] as String?) ?? target.body;
     final newAuthor = (entry['author'] as String?) ?? target.author;
+    final newMeta = RedditMediaMetadataItem.parseMap(entry['media_metadata']);
 
     List<RedditComment> patch(List<RedditComment> list) {
       return list.map((c) {
@@ -245,6 +207,7 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
           return c.copyWith(
             author: newAuthor,
             body: newBody,
+            mediaMetadata: newMeta.isNotEmpty ? newMeta : c.mediaMetadata,
             isRestoredFromArchive: true,
           );
         }
@@ -252,7 +215,10 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
       }).toList();
     }
 
-    setState(() => _comments = patch(_comments));
+    setState(() {
+      _comments = patch(_comments);
+      _rebuildFlatComments();
+    });
   }
 
   Future<void> _handleOpenUrl(String url) async {
@@ -304,7 +270,10 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
       }).toList();
     }
 
-    setState(() => _comments = patch(_comments, nextDir));
+    setState(() {
+      _comments = patch(_comments, nextDir);
+      _rebuildFlatComments();
+    });
     try {
       await widget.appState.api.vote(
         fullname: target.fullname,
@@ -315,7 +284,10 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
       );
     } catch (e) {
       if (!mounted) return;
-      setState(() => _comments = patch(_comments, currentDir));
+      setState(() {
+        _comments = patch(_comments, currentDir);
+        _rebuildFlatComments();
+      });
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('$e')));
     }
@@ -734,8 +706,9 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
   Widget build(BuildContext context) {
     final palette = widget.appState.palette;
     final cleanToolbar = widget.appState.morphe.cleanCommentsToolbar;
-    final flat = _flattenComments();
+    final flat = _flatComments;
     final p = _post;
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
 
     return Scaffold(
       appBar: AppBar(
@@ -764,6 +737,7 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
               if (!_showFindBar) {
                 _findCtrl.clear();
                 _findQuery = '';
+                _rebuildFlatComments();
               }
             }),
           ),
@@ -780,222 +754,127 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
             ),
         ],
       ),
-      body: LayoutBuilder(
-        builder: (context, constraints) {
-          final maxWidth = constraints.maxWidth;
-          final maxHeight = constraints.maxHeight;
-          const fabWidth = 56.0;
-          const edgeMargin = 16.0;
-          final bottomInset = MediaQuery.of(context).padding.bottom;
-          final maxBottom = (maxHeight - 160.0).clamp(80.0, 420.0);
-
-          final leftPx = _activeFabDragOffset != null
-              ? _activeFabDragOffset!.dx
-              : (_jumpFabOnLeft
-                  ? edgeMargin
-                  : (maxWidth - fabWidth - edgeMargin).clamp(edgeMargin, maxWidth));
-          final bottomPx = (_activeFabDragOffset != null
-                  ? _activeFabDragOffset!.dy
-                  : _jumpFabBottomOffset + bottomInset)
-              .clamp(16.0 + bottomInset, maxBottom);
-
-          return Stack(
-            children: [
-              Column(
-                children: [
-                  if (_showFindBar)
-                    Container(
-                      color: palette.bar,
-                      padding: const EdgeInsets.fromLTRB(14, 6, 14, 10),
-                      child: TextField(
-                        controller: _findCtrl,
-                        autofocus: true,
-                        decoration: InputDecoration(
-                          isDense: true,
-                          hintText: 'Find in comments...',
-                          prefixIcon: const Icon(Icons.search_rounded, size: 19),
-                          suffixText: _findQuery.isNotEmpty
-                              ? '${flat.length} found'
-                              : null,
-                          suffixIcon: _findQuery.isNotEmpty
-                              ? IconButton(
-                                  icon: const Icon(Icons.clear_rounded,
-                                      size: 18),
-                                  onPressed: () {
-                                    _findCtrl.clear();
-                                    setState(() => _findQuery = '');
-                                  },
-                                )
-                              : null,
-                        ),
-                        onChanged: (v) => setState(() => _findQuery = v),
-                      ),
+      body: Column(
+        children: [
+          if (_showFindBar)
+            Container(
+              color: palette.bar,
+              padding: const EdgeInsets.fromLTRB(14, 6, 14, 10),
+              child: TextField(
+                controller: _findCtrl,
+                autofocus: true,
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: 'Find in comments...',
+                  prefixIcon: const Icon(Icons.search_rounded, size: 19),
+                  suffixText:
+                      _findQuery.isNotEmpty ? '${flat.length} found' : null,
+                  suffixIcon: _findQuery.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.clear_rounded, size: 18),
+                          onPressed: () {
+                            _findCtrl.clear();
+                            setState(() {
+                              _findQuery = '';
+                              _rebuildFlatComments();
+                            });
+                          },
+                        )
+                      : null,
+                ),
+                onChanged: (v) => setState(() {
+                  _findQuery = v;
+                  _rebuildFlatComments();
+                }),
+              ),
+            ),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: _loadComments,
+              child: CustomScrollView(
+                controller: _scrollController,
+                cacheExtent: 650,
+                slivers: [
+                  if (p != null)
+                    SliverToBoxAdapter(
+                      child: _buildPostHeader(p, palette, cleanToolbar),
                     ),
-                  Expanded(
-                    child: RefreshIndicator(
-                      onRefresh: _loadComments,
-                      child: CustomScrollView(
-                        controller: _scrollController,
-                        slivers: [
-                          if (p != null)
-                            SliverToBoxAdapter(
-                              child: _buildPostHeader(p, palette, cleanToolbar),
-                            ),
-                          if (_loading && _comments.isEmpty)
-                            const SliverFillRemaining(
-                              child: Center(child: CircularProgressIndicator()),
-                            )
-                          else if (_error != null && _comments.isEmpty)
-                            SliverFillRemaining(
-                              child: Center(
-                                child: Padding(
-                                  padding: const EdgeInsets.all(24),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(_error!,
-                                          textAlign: TextAlign.center),
-                                      const SizedBox(height: 12),
-                                      FilledButton(
-                                        onPressed: _loadComments,
-                                        child: const Text('Retry'),
-                                      ),
-                                    ],
-                                  ),
-                                ),
+                  if (_loading && _comments.isEmpty)
+                    const SliverFillRemaining(
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else if (_error != null && _comments.isEmpty)
+                    SliverFillRemaining(
+                      child: Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(_error!, textAlign: TextAlign.center),
+                              const SizedBox(height: 12),
+                              FilledButton(
+                                onPressed: _loadComments,
+                                child: const Text('Retry'),
                               ),
-                            )
-                          else
-                            SliverList.separated(
-                              itemCount: flat.length,
-                              separatorBuilder: (_, _) =>
-                                  const Divider(height: 1),
-                              itemBuilder: (_, index) {
-                                final item = flat[index];
-                                return CommentTile(
-                                  comment: item.comment,
-                                  parentPost: p,
-                                  appState: widget.appState,
-                                  collapsed: item.collapsed,
-                                  hiddenChildCount: item.hiddenChildren,
-                                  highlighted: item.highlighted,
-                                  onToggleCollapse: () {
-                                    setState(() {
-                                      if (_collapsedIds
-                                          .contains(item.comment.id)) {
-                                        _collapsedIds.remove(item.comment.id);
-                                      } else {
-                                        _collapsedIds.add(item.comment.id);
-                                      }
-                                    });
-                                  },
-                                  onCollapseToRoot: item.comment.depth > 0
-                                      ? () {
-                                          setState(() {
-                                            _collapsedIds.add(item.rootId);
-                                          });
-                                        }
-                                      : null,
-                                  onUpvote: () => _voteComment(item.comment, 1),
-                                  onDownvote: () =>
-                                      _voteComment(item.comment, -1),
-                                  onReply: () => _openReplyComposer(
-                                    parentFullname: item.comment.fullname,
-                                    replyingToLabel: 'u/${item.comment.author}',
-                                  ),
-                                  onTapRevealDeleted: () =>
-                                      _restoreSingleDeletedComment(
-                                          item.comment),
-                                  onOpenUrl: _handleOpenUrl,
-                                );
-                              },
-                            ),
-                          const SliverToBoxAdapter(child: SizedBox(height: 112)),
-                        ],
+                            ],
+                          ),
+                        ),
                       ),
+                    )
+                  else
+                    SliverList.separated(
+                      addAutomaticKeepAlives: false,
+                      itemCount: flat.length,
+                      separatorBuilder: (_, _) => const Divider(height: 1),
+                      itemBuilder: (_, index) {
+                        final item = flat[index];
+                        return CommentTile(
+                          key: ValueKey(item.comment.id),
+                          comment: item.comment,
+                          parentPost: p,
+                          appState: widget.appState,
+                          collapsed: item.collapsed,
+                          hiddenChildCount: item.hiddenChildren,
+                          highlighted: item.highlighted,
+                          onToggleCollapse: () {
+                            setState(() {
+                              if (_collapsedIds.contains(item.comment.id)) {
+                                _collapsedIds.remove(item.comment.id);
+                              } else {
+                                _collapsedIds.add(item.comment.id);
+                              }
+                              _rebuildFlatComments();
+                            });
+                          },
+                          onCollapseToRoot: item.comment.depth > 0
+                              ? () {
+                                  setState(() {
+                                    _collapsedIds.add(item.rootId);
+                                    _rebuildFlatComments();
+                                  });
+                                }
+                              : null,
+                          onUpvote: () => _voteComment(item.comment, 1),
+                          onDownvote: () => _voteComment(item.comment, -1),
+                          onReply: () => _openReplyComposer(
+                            parentFullname: item.comment.fullname,
+                            replyingToLabel: 'u/${item.comment.author}',
+                          ),
+                          onTapRevealDeleted: () =>
+                              _restoreSingleDeletedComment(item.comment),
+                          onOpenUrl: _handleOpenUrl,
+                        );
+                      },
                     ),
+                  SliverToBoxAdapter(
+                    child: SizedBox(height: bottomInset + 24),
                   ),
                 ],
               ),
-
-              // Draggable Floating Comment Jump Button (snaps cleanly left/right
-              // and persists preferred thumb height across threads)
-              if (_fabVisible && flat.isNotEmpty)
-                AnimatedPositioned(
-                  duration: _activeFabDragOffset != null
-                      ? Duration.zero
-                      : const Duration(milliseconds: 200),
-                  curve: Curves.easeOutCubic,
-                  left: leftPx,
-                  bottom: bottomPx,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (p != null)
-                        FloatingActionButton.small(
-                          heroTag: 'reply_post_fab_${widget.permalink}',
-                          tooltip: 'Reply to post',
-                          onPressed: () => _openReplyComposer(
-                            parentFullname: p.fullname,
-                            replyingToLabel: 'u/${p.author}',
-                          ),
-                          child: const Icon(Icons.reply_rounded),
-                        ),
-                      const SizedBox(height: 10),
-                      GestureDetector(
-                        onPanStart: (_) {
-                          HapticFeedback.selectionClick();
-                          setState(() {
-                            _activeFabDragOffset = Offset(leftPx, bottomPx);
-                          });
-                        },
-                        onPanUpdate: (details) {
-                          final curr =
-                              _activeFabDragOffset ?? Offset(leftPx, bottomPx);
-                          final nextX = (curr.dx + details.delta.dx)
-                              .clamp(8.0, (maxWidth - fabWidth - 8.0).clamp(8.0, maxWidth));
-                          final nextBottom = (curr.dy - details.delta.dy)
-                              .clamp(16.0 + bottomInset, maxBottom);
-                          setState(() {
-                            _activeFabDragOffset = Offset(nextX, nextBottom);
-                          });
-                        },
-                        onPanEnd: (_) {
-                          final curr =
-                              _activeFabDragOffset ?? Offset(leftPx, bottomPx);
-                          final snapLeft =
-                              (curr.dx + fabWidth / 2) < (maxWidth / 2);
-                          final savedBottom =
-                              (curr.dy - bottomInset).clamp(16.0, 420.0);
-                          HapticFeedback.lightImpact();
-                          setState(() {
-                            _jumpFabOnLeft = snapLeft;
-                            _jumpFabBottomOffset = savedBottom;
-                            _activeFabDragOffset = null;
-                          });
-                          widget.appState.setJumpFabPosition(
-                            onLeft: snapLeft,
-                            bottomOffset: savedBottom,
-                          );
-                        },
-                        onPanCancel: () =>
-                            setState(() => _activeFabDragOffset = null),
-                        child: FloatingActionButton(
-                          heroTag: 'athena_jump_fab_${widget.permalink}',
-                          tooltip:
-                              'Jump to next parent comment (drag to move left/right)',
-                          onPressed: () => _jumpToNextParentComment(flat),
-                          child: const Icon(
-                            Icons.keyboard_double_arrow_down_rounded,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-            ],
-          );
-        },
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1182,10 +1061,11 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
               ),
             ),
           ],
-          if (p.selftext.isNotEmpty) ...[
+          if (p.selftext.isNotEmpty || p.mediaMetadata.isNotEmpty) ...[
             const SizedBox(height: 12),
             RedditMarkdownView(
               text: p.selftext,
+              mediaMetadata: p.mediaMetadata,
               appState: widget.appState,
               onOpenUrl: _handleOpenUrl,
             ),

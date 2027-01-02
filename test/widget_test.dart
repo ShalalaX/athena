@@ -14,6 +14,8 @@ import 'package:athena/services/reddit_api_service.dart';
 import 'package:athena/services/reddit_auth_service.dart';
 import 'package:athena/services/ublock_engine.dart';
 import 'package:athena/theme/athena_themes.dart';
+import 'package:athena/widgets/athena_resilient_image.dart';
+import 'package:athena/widgets/reddit_markdown_view.dart';
 import 'package:athena/widgets/sort_sheet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -868,6 +870,136 @@ paths:
         CustomJsonEndpointService.unresolvedTokens('/api/v1/{service}/user/alice'),
         ['service'],
       );
+    });
+
+    test('RedditComment parses media_metadata for AnimatedImage, Image, and Giphy v1 URLs', () {
+      final tree = RedditComment.parseTree({
+        'data': {
+          'children': [
+            {
+              'kind': 't1',
+              'data': {
+                'id': 'c_anim',
+                'author': 'Allergic2Stereotypes',
+                'body': '![gif](giphy|abc123XYZ|downsized)',
+                'score': 1006,
+                'created_utc': 1700000000,
+                'media_metadata': {
+                  'giphy|abc123XYZ|downsized': {
+                    'status': 'valid',
+                    'e': 'AnimatedImage',
+                    'm': 'image/gif',
+                    's': {
+                      'gif': 'https://media.giphy.com/media/v1.Y2lkPTc5MGI3/abc123XYZ/giphy.gif?cid=1&amp;rid=2',
+                      'mp4': 'https://media.giphy.com/media/abc123XYZ/giphy.mp4',
+                      'x': 480,
+                      'y': 270,
+                    },
+                  },
+                },
+              },
+            },
+            {
+              'kind': 't1',
+              'data': {
+                'id': 'c_img',
+                'author': 'photo_user',
+                'body': '![img](nativeImg999)',
+                'score': 42,
+                'created_utc': 1700000001,
+                'media_metadata': {
+                  'nativeImg999': {
+                    'status': 'valid',
+                    'e': 'Image',
+                    'm': 'image/jpeg',
+                    's': {
+                      'u': 'https://preview.redd.it/nativeImg999.jpeg?width=640&amp;s=abc',
+                      'x': 640,
+                      'y': 480,
+                    },
+                  },
+                },
+              },
+            },
+          ],
+        },
+      });
+
+      expect(tree.length, 2);
+      final gifMeta = tree[0].mediaMetadata['giphy|abc123XYZ|downsized'];
+      expect(gifMeta, isNotNull);
+      expect(gifMeta!.isAnimated, isTrue);
+      expect(
+        gifMeta.gifUrl,
+        'https://media.giphy.com/media/v1.Y2lkPTc5MGI3/abc123XYZ/giphy.gif?cid=1&rid=2',
+      );
+      expect(gifMeta.mp4Url, 'https://media.giphy.com/media/abc123XYZ/giphy.mp4');
+      expect(gifMeta.width, 480);
+
+      final imgMeta = tree[1].mediaMetadata['nativeImg999'];
+      expect(imgMeta, isNotNull);
+      expect(imgMeta!.isAnimated, isFalse);
+      expect(imgMeta.canonicalUrl, 'https://i.redd.it/nativeImg999.jpg');
+      expect(imgMeta.candidateImageUrls(), contains('https://i.redd.it/nativeImg999.jpg'));
+
+      // Verify GiphyResolverService handles v1.<token> URLs without capturing "v1"
+      expect(
+        GiphyResolverService.extractId(
+          'https://media.giphy.com/media/v1.Y2lkPTc5MGI3/abc123XYZ/giphy.gif',
+        ),
+        'abc123XYZ',
+      );
+      expect(
+        GiphyResolverService.extractId('https://i.giphy.com/xyz789.gif'),
+        'xyz789',
+      );
+    });
+
+    testWidgets('RedditMarkdownView renders media-only comments without collapsing blank', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final appState = AppState();
+      await appState.init();
+
+      final meta = RedditMediaMetadataItem.parseMap({
+        'gifOnlyId': {
+          'status': 'valid',
+          'e': 'AnimatedImage',
+          'm': 'image/gif',
+          's': {
+            'gif': 'https://i.redd.it/gifOnlyId.gif',
+            'x': 320,
+            'y': 240,
+          },
+        },
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                // Blank body + orphan media_metadata (must render image + GIF badge!)
+                RedditMarkdownView(
+                  text: '\u200b',
+                  mediaMetadata: meta,
+                  appState: appState,
+                ),
+                // Giphy-only tag (must render non-zero AthenaResilientImage!)
+                RedditMarkdownView(
+                  text: '![gif](giphy|abc123XYZ|downsized)',
+                  appState: appState,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byType(AthenaResilientImage), findsNWidgets(2));
+      expect(find.text('GIF'), findsNWidgets(2));
+      final firstSize = tester.getSize(find.byType(AthenaResilientImage).first);
+      expect(firstSize.width, greaterThan(50));
+      expect(firstSize.height, greaterThan(50));
     });
   });
 }

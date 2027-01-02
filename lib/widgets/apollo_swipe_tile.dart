@@ -4,8 +4,10 @@ import 'package:flutter/services.dart';
 import '../services/app_state.dart';
 
 /// Athena 2-stage horizontal swipe gesture container:
-/// Short swipe triggers the primary action; pulling past the long threshold
-/// triggers the secondary action with distinct haptic feedback and color pop.
+/// - Keeps a **single stable widget tree** so swiping NEVER unmounts/remounts
+///   child `PostCard`s, images, galleries, or video players!
+/// - Drives translation & reveal badge via `ValueNotifier<double>` so horizontal
+///   drag updates never rebuild `widget.child`.
 class ApolloSwipeTile extends StatefulWidget {
   final Widget child;
   final SwipeAction rightShort;
@@ -28,23 +30,27 @@ class ApolloSwipeTile extends StatefulWidget {
   State<ApolloSwipeTile> createState() => _ApolloSwipeTileState();
 }
 
-class _ApolloSwipeTileState extends State<ApolloSwipeTile>
-    with SingleTickerProviderStateMixin {
-  double _dragDx = 0;
+class _ApolloSwipeTileState extends State<ApolloSwipeTile> {
+  final ValueNotifier<double> _dragDx = ValueNotifier<double>(0);
   int _lastStage = 0; // 0 none, 1 short, 2 long
 
   static const double _shortThreshold = 68;
   static const double _longThreshold = 152;
 
-  SwipeAction get _activeAction {
-    if (_dragDx > 0) {
-      if (_dragDx >= _longThreshold && widget.rightLong != SwipeAction.none) {
+  @override
+  void dispose() {
+    _dragDx.dispose();
+    super.dispose();
+  }
+
+  SwipeAction _actionFor(double dx) {
+    if (dx > 0) {
+      if (dx >= _longThreshold && widget.rightLong != SwipeAction.none) {
         return widget.rightLong;
       }
       return widget.rightShort;
-    } else if (_dragDx < 0) {
-      if (_dragDx.abs() >= _longThreshold &&
-          widget.leftLong != SwipeAction.none) {
+    } else if (dx < 0) {
+      if (dx.abs() >= _longThreshold && widget.leftLong != SwipeAction.none) {
         return widget.leftLong;
       }
       return widget.leftShort;
@@ -52,18 +58,17 @@ class _ApolloSwipeTileState extends State<ApolloSwipeTile>
     return SwipeAction.none;
   }
 
-  int get _currentStage {
-    final abs = _dragDx.abs();
-    final hasLong = (_dragDx > 0 && widget.rightLong != SwipeAction.none) ||
-        (_dragDx < 0 && widget.leftLong != SwipeAction.none);
+  int _stageFor(double dx) {
+    final abs = dx.abs();
+    final hasLong = (dx > 0 && widget.rightLong != SwipeAction.none) ||
+        (dx < 0 && widget.leftLong != SwipeAction.none);
     if (hasLong && abs >= _longThreshold) return 2;
     if (abs >= _shortThreshold) return 1;
     return 0;
   }
 
   void _onDragUpdate(DragUpdateDetails details) {
-    final nextDx = (_dragDx + details.delta.dx).clamp(-220.0, 220.0);
-    // Prevent dragging in a direction where both short & long are disabled
+    final nextDx = (_dragDx.value + details.delta.dx).clamp(-220.0, 220.0);
     if (nextDx > 0 &&
         widget.rightShort == SwipeAction.none &&
         widget.rightLong == SwipeAction.none) {
@@ -75,8 +80,8 @@ class _ApolloSwipeTileState extends State<ApolloSwipeTile>
       return;
     }
 
-    setState(() => _dragDx = nextDx);
-    final stage = _currentStage;
+    _dragDx.value = nextDx;
+    final stage = _stageFor(nextDx);
     if (stage != _lastStage) {
       if (stage == 1) HapticFeedback.selectionClick();
       if (stage == 2) HapticFeedback.mediumImpact();
@@ -85,93 +90,91 @@ class _ApolloSwipeTileState extends State<ApolloSwipeTile>
   }
 
   void _onDragEnd(DragEndDetails details) {
-    final stage = _currentStage;
-    final action = _activeAction;
-    setState(() {
-      _dragDx = 0;
-      _lastStage = 0;
-    });
+    final dx = _dragDx.value;
+    final stage = _stageFor(dx);
+    final action = _actionFor(dx);
+    _dragDx.value = 0;
+    _lastStage = 0;
     if (stage > 0 && action != SwipeAction.none) {
       widget.onAction(action);
     }
   }
 
+  void _onDragCancel() {
+    _dragDx.value = 0;
+    _lastStage = 0;
+  }
+
   @override
   Widget build(BuildContext context) {
-    // Zero-overhead fast path while scrolling at rest (no Stack/Matrix4 allocation)
-    if (_dragDx == 0) {
-      return GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onHorizontalDragUpdate: _onDragUpdate,
-        onHorizontalDragEnd: _onDragEnd,
-        child: widget.child,
-      );
-    }
-
-    final action = _activeAction;
-    final stage = _currentStage;
-    final isRight = _dragDx > 0;
-
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onHorizontalDragUpdate: _onDragUpdate,
       onHorizontalDragEnd: _onDragEnd,
-      onHorizontalDragCancel: () => setState(() {
-        _dragDx = 0;
-        _lastStage = 0;
-      }),
-      child: Stack(
-        children: [
-          if (action != SwipeAction.none)
-            Positioned.fill(
-              child: Container(
-                color: action.color.withValues(alpha: stage > 0 ? 0.28 : 0.12),
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                alignment:
-                    isRight ? Alignment.centerLeft : Alignment.centerRight,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (isRight) ...[
-                      Icon(
-                        action.icon,
-                        color: action.color,
-                        size: stage == 2 ? 26 : 22,
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        action.label,
-                        style: TextStyle(
-                          color: action.color,
-                          fontWeight: FontWeight.w800,
-                          fontSize: stage == 2 ? 14 : 12.5,
-                        ),
-                      ),
-                    ] else ...[
-                      Text(
-                        action.label,
-                        style: TextStyle(
-                          color: action.color,
-                          fontWeight: FontWeight.w800,
-                          fontSize: stage == 2 ? 14 : 12.5,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Icon(
-                        action.icon,
-                        color: action.color,
-                        size: stage == 2 ? 26 : 22,
-                      ),
-                    ],
-                  ],
+      onHorizontalDragCancel: _onDragCancel,
+      child: ValueListenableBuilder<double>(
+        valueListenable: _dragDx,
+        child: widget.child,
+        builder: (context, dx, child) {
+          final action = dx == 0 ? SwipeAction.none : _actionFor(dx);
+          final stage = dx == 0 ? 0 : _stageFor(dx);
+          final isRight = dx > 0;
+
+          return Stack(
+            children: [
+              if (dx != 0 && action != SwipeAction.none)
+                Positioned.fill(
+                  child: Container(
+                    color:
+                        action.color.withValues(alpha: stage > 0 ? 0.28 : 0.12),
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    alignment:
+                        isRight ? Alignment.centerLeft : Alignment.centerRight,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (isRight) ...[
+                          Icon(
+                            action.icon,
+                            color: action.color,
+                            size: stage == 2 ? 26 : 22,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            action.label,
+                            style: TextStyle(
+                              color: action.color,
+                              fontWeight: FontWeight.w800,
+                              fontSize: stage == 2 ? 14 : 12.5,
+                            ),
+                          ),
+                        ] else ...[
+                          Text(
+                            action.label,
+                            style: TextStyle(
+                              color: action.color,
+                              fontWeight: FontWeight.w800,
+                              fontSize: stage == 2 ? 14 : 12.5,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Icon(
+                            action.icon,
+                            color: action.color,
+                            size: stage == 2 ? 26 : 22,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 ),
+              Transform.translate(
+                offset: Offset(dx, 0),
+                child: child,
               ),
-            ),
-          Transform.translate(
-            offset: Offset(_dragDx, 0),
-            child: widget.child,
-          ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -9,9 +10,10 @@ import 'services/app_state.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Generous in-memory decoded image cache for jank-free 120Hz scrolling
-  PaintingBinding.instance.imageCache.maximumSize = 250;
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 120 << 20; // 120 MB
+  // Balanced decoded image cache: smooth 120Hz scrolling without triggering
+  // Android GPU texture eviction / OOM pressure on background -> resume.
+  PaintingBinding.instance.imageCache.maximumSize = 160;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 72 << 20; // 72 MB
 
   // Edge-to-edge system chrome (Android 15+ Morphe nav inset compatibility)
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -24,7 +26,7 @@ Future<void> main() async {
 
   final appState = AppState();
 
-  // Morphe `Hook exception handler`: records unhandled crashes locally when enabled
+  // Morphe `Hook exception handler`: records unhandled crashes safely (deferred)
   FlutterError.onError = (details) {
     FlutterError.presentError(details);
     if (appState.morphe.hookExceptionHandler) {
@@ -39,6 +41,8 @@ Future<void> main() async {
     return false;
   };
 
-  await appState.init();
+  // Mount AthenaApp immediately so its built-in splash renders on Frame 1
+  // instead of holding the Android LaunchTheme window while prefs/uBlock init.
   runApp(AthenaApp(appState: appState));
+  unawaited(appState.init());
 }

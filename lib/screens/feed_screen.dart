@@ -300,14 +300,16 @@ class _FeedScreenState extends State<FeedScreen> {
       }
 
       if (!mounted) return;
+      final existingIds = reset ? <String>{} : _posts.map((e) => e.id).toSet();
       final merged = reset
           ? collected
           : [
               ..._posts,
-              ...collected.where(
-                (p) => !_posts.any((existing) => existing.id == p.id),
-              ),
+              ...collected.where((p) => existingIds.add(p.id)),
             ];
+      if (reset) {
+        _prefetchedUrls.clear();
+      }
       setState(() {
         _posts = merged;
         _after = cursor;
@@ -315,7 +317,11 @@ class _FeedScreenState extends State<FeedScreen> {
         _loading = false;
         _loadingMore = false;
       });
-      _prefetchRange(reset ? 0 : (merged.length - collected.length).clamp(0, merged.length));
+      final prefetchStart =
+          reset ? 0 : (merged.length - collected.length).clamp(0, merged.length);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _prefetchRange(prefetchStart);
+      });
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -328,17 +334,31 @@ class _FeedScreenState extends State<FeedScreen> {
 
   final Set<String> _prefetchedUrls = {};
 
-  /// Lookahead image prefetching so images are already warm in cache before
-  /// scrolling into view (eliminates late-popping stutter).
+  /// Lookahead image prefetching using the EXACT same ResizeImage +
+  /// CachedNetworkImageProvider cache key as `AthenaResilientImage` (100% cache hit!).
   void _prefetchRange(int startIndex) {
     if (!mounted) return;
     final maxWidth = widget.appState.compactPosts ? 220 : 960;
-    final end = (startIndex + 5).clamp(0, _posts.length);
+    final maxHeight = widget.appState.compactPosts ? 220 : 1440;
+    final end = (startIndex + 4).clamp(0, _posts.length);
     for (var i = startIndex; i < end; i++) {
-      final url = _posts[i].previewImageUrl;
-      if (url != null && url.startsWith('http') && _prefetchedUrls.add(url)) {
+      final post = _posts[i];
+      if (post.over18 && widget.appState.blurNsfw) continue;
+      final candidates = post.previewImageCandidates();
+      if (candidates.isEmpty) continue;
+      final url = candidates.first;
+      final path = (Uri.tryParse(url)?.path ?? '').toLowerCase();
+      if (path.endsWith('.gif')) continue; // Never pre-decode animated GIFs off-screen
+      if (url.startsWith('http') && _prefetchedUrls.add(url)) {
+        if (_prefetchedUrls.length > 120) {
+          _prefetchedUrls.remove(_prefetchedUrls.first);
+        }
         precacheImage(
-          CachedNetworkImageProvider(url, maxWidth: maxWidth),
+          ResizeImage.resizeIfNeeded(
+            maxWidth,
+            maxHeight,
+            CachedNetworkImageProvider(url),
+          ),
           context,
         ).catchError((_) {});
       }
@@ -859,7 +879,7 @@ class _FeedScreenState extends State<FeedScreen> {
     final displayTitle = _subreddit == 'home'
         ? 'Home'
         : (_subreddit == 'popular' ? 'Popular' : 'r/$_subreddit');
-    final isSplitView = MediaQuery.of(context).size.width >= 760;
+    final isSplitView = MediaQuery.sizeOf(context).width >= 760;
 
     return Scaffold(
       appBar: AppBar(
@@ -1030,7 +1050,7 @@ class _FeedScreenState extends State<FeedScreen> {
 
     return ListView.separated(
       controller: _scrollController,
-      cacheExtent: 1400,
+      cacheExtent: 650,
       addAutomaticKeepAlives: false,
       padding: EdgeInsets.only(
         bottom: widget.appState.liquidGlassNav ? 104 : 84,
@@ -1046,8 +1066,10 @@ class _FeedScreenState extends State<FeedScreen> {
           return _buildSubredditHeaderCard(_subredditInfo!, palette);
         }
         final index = rawIndex - headerOffset;
-        if (index < _posts.length) {
-          _prefetchRange(index + 1);
+        if (index < _posts.length && index % 3 == 0) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _prefetchRange(index + 1);
+          });
         }
         if (index >= _posts.length) {
           if (_loadingMore) {

@@ -967,7 +967,8 @@ Widget _buildCustomJsonSection(dynamic palette) {
     return RefreshIndicator(
       onRefresh: _load,
       child: ListView.separated(
-        cacheExtent: 1200,
+        cacheExtent: 550,
+        addAutomaticKeepAlives: false,
         itemCount: _posts.length,
         separatorBuilder: (_, _) => Divider(
           height: 0.7,
@@ -977,6 +978,7 @@ Widget _buildCustomJsonSection(dynamic palette) {
         itemBuilder: (_, i) {
           final p = _posts[i];
           return PostCard(
+            key: ValueKey(p.id),
             post: p,
             appState: widget.appState,
             onTap: () => Navigator.of(context).push(
@@ -1071,7 +1073,7 @@ Widget _buildCustomJsonSection(dynamic palette) {
     return RefreshIndicator(
       onRefresh: _load,
       child: CustomScrollView(
-        cacheExtent: 1200,
+        cacheExtent: 500,
         slivers: [
           SliverToBoxAdapter(
             child: Padding(
@@ -1228,17 +1230,25 @@ Widget _buildCustomJsonSection(dynamic palette) {
     );
   }
 
+  ProfileLinksResult? _cachedLinksResult;
+  String _cachedLinksSig = '';
+
   /// Extracts & displays public social links and handles shared in the user's
   /// profile bio, social links, pinned/regular posts, and comments.
   Widget _buildLinksTab(dynamic palette) {
     if (_loading) return AthenaFeedSkeleton(palette: palette, count: 4);
 
-    final extracted = ProfileLinksExtractor.extract(
-      username: widget.username,
-      about: _about,
-      posts: [..._posts, ..._flaggedPosts],
-      comments: [..._comments, ..._archivedComments],
-    );
+    final sig =
+        '${widget.username}|${_about?.length}|${_posts.length}|${_flaggedPosts.length}|${_comments.length}|${_archivedComments.length}';
+    final extracted = (_cachedLinksResult != null && _cachedLinksSig == sig)
+        ? _cachedLinksResult!
+        : (_cachedLinksSig = sig,
+            _cachedLinksResult = ProfileLinksExtractor.extract(
+              username: widget.username,
+              about: _about,
+              posts: [..._posts, ..._flaggedPosts],
+              comments: [..._comments, ..._archivedComments],
+            )).$2;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 36),

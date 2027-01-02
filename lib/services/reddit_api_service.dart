@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
 
 import 'package:http/http.dart' as http;
 
@@ -22,9 +24,6 @@ class RedditApiException implements Exception {
 /// for `/r/all` and explicit read-only mode) with Boost Morphe patch behavior.
 class RedditApiService {
   final http.Client _http;
-  final RedditAuthService authService;
-  final ArcticShiftService arcticShift;
-  final SLinkResolverService sLinkResolver;
   final RandomSubredditService randomSubreddit;
 
   RedditApiService({
@@ -33,11 +32,48 @@ class RedditApiService {
     ArcticShiftService? arcticShift,
     SLinkResolverService? sLinkResolver,
     RandomSubredditService? randomSubreddit,
-  })  : _http = client ?? http.Client(),
-        authService = authService ?? RedditAuthService(client: client),
-        arcticShift = arcticShift ?? ArcticShiftService(client: client),
-        sLinkResolver = sLinkResolver ?? SLinkResolverService(client: client),
-        randomSubreddit = randomSubreddit ?? RandomSubredditService();
+  }) : _http = client ?? http.Client(),
+       randomSubreddit = randomSubreddit ?? RandomSubredditService() {
+    this.authService = authService ?? RedditAuthService(client: _http);
+    this.arcticShift = arcticShift ?? ArcticShiftService(client: _http);
+    this.sLinkResolver = sLinkResolver ?? SLinkResolverService(client: _http);
+  }
+
+  late final RedditAuthService authService;
+  late final ArcticShiftService arcticShift;
+  late final SLinkResolverService sLinkResolver;
+
+  /// Performs an idempotent GET with strict timeout and one automatic retry on
+  /// transient stale keep-alive socket errors (common after Android Doze).
+  Future<http.Response> _getWithRetry(
+    Uri uri, {
+    Map<String, String>? headers,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    try {
+      return await _http.get(uri, headers: headers).timeout(timeout);
+    } on SocketException {
+      return await _http.get(uri, headers: headers).timeout(timeout);
+    } on http.ClientException {
+      return await _http.get(uri, headers: headers).timeout(timeout);
+    }
+  }
+
+  Future<http.Response> _postWithTimeout(
+    Uri uri, {
+    Map<String, String>? headers,
+    Object? body,
+    Duration timeout = const Duration(seconds: 15),
+  }) {
+    return _http.post(uri, headers: headers, body: body).timeout(timeout);
+  }
+
+  static Future<dynamic> _decodeJsonOffMainIfLarge(String body) {
+    if (body.length < 32768) {
+      return Future<dynamic>.value(jsonDecode(body));
+    }
+    return Isolate.run(() => jsonDecode(body));
+  }
 
   Future<Map<String, String>> _buildHeaders({
     required SpoofClientConfig config,
@@ -236,7 +272,7 @@ class RedditApiService {
       onRefreshSession: onRefreshSession,
     );
 
-    final res = await _http.get(uri, headers: headers).timeout(const Duration(seconds: 15));
+    final res = await _getWithRetry(uri, headers: headers);
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw RedditApiException(
         'Could not load comments (HTTP ${res.statusCode})',
@@ -244,7 +280,7 @@ class RedditApiService {
       );
     }
 
-    final decoded = jsonDecode(res.body);
+    final decoded = await _decodeJsonOffMainIfLarge(res.body);
     if (decoded is! List || decoded.length < 2) {
       return (post: null, comments: const <RedditComment>[]);
     }
@@ -317,10 +353,11 @@ class RedditApiService {
       session: session,
       onRefreshSession: onRefreshSession,
     );
-    final res = await _http.post(
+    final res = await _postWithTimeout(
       Uri.parse('https://oauth.reddit.com/api/vote'),
       headers: headers,
       body: {'id': fullname, 'dir': '$dir'},
+      timeout: const Duration(seconds: 12),
     );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw RedditApiException('Vote failed (HTTP ${res.statusCode})');
@@ -343,10 +380,11 @@ class RedditApiService {
       onRefreshSession: onRefreshSession,
     );
     final endpoint = save ? 'save' : 'unsave';
-    final res = await _http.post(
+    final res = await _postWithTimeout(
       Uri.parse('https://oauth.reddit.com/api/$endpoint'),
       headers: headers,
       body: {'id': fullname},
+      timeout: const Duration(seconds: 12),
     );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw RedditApiException('Save action failed (HTTP ${res.statusCode})');
@@ -365,10 +403,11 @@ class RedditApiService {
       session: session,
       onRefreshSession: onRefreshSession,
     );
-    await _http.post(
+    await _postWithTimeout(
       Uri.parse('https://oauth.reddit.com/api/hide'),
       headers: headers,
       body: {'id': fullname},
+      timeout: const Duration(seconds: 12),
     );
   }
 
@@ -387,7 +426,7 @@ class RedditApiService {
       session: session,
       onRefreshSession: onRefreshSession,
     );
-    final res = await _http.post(
+    final res = await _postWithTimeout(
       Uri.parse('https://oauth.reddit.com/api/comment'),
       headers: headers,
       body: {
@@ -429,7 +468,7 @@ class RedditApiService {
     if (kind == 'self' && text != null) body['text'] = text;
     if (kind == 'link' && url != null) body['url'] = url;
 
-    final res = await _http.post(
+    final res = await _postWithTimeout(
       Uri.parse('https://oauth.reddit.com/api/submit'),
       headers: headers,
       body: body,
@@ -531,13 +570,14 @@ class RedditApiService {
       session: session,
       onRefreshSession: onRefreshSession,
     );
-    final res = await _http.post(
+    final res = await _postWithTimeout(
       Uri.parse('https://oauth.reddit.com/api/subscribe'),
       headers: headers,
       body: {
         'action': subscribe ? 'sub' : 'unsub',
         'sr_name': subreddit,
       },
+      timeout: const Duration(seconds: 12),
     );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw RedditApiException('Subscribe failed (HTTP ${res.statusCode})');
@@ -853,8 +893,13 @@ class RedditApiService {
     required Set<String> livePostIds,
     required Set<String> liveCommentIds,
   }) async {
-    final postRes = await arcticShift.fetchAuthorPosts(username);
-    final commentRes = await arcticShift.fetchAuthorComments(username);
+    final results = await Future.wait([
+      arcticShift.fetchAuthorPosts(username),
+      arcticShift.fetchAuthorComments(username),
+    ]);
+    final postRes = results[0] as ({List<RedditPost> posts, String source});
+    final commentRes =
+        results[1] as ({List<RedditComment> comments, String source});
 
     final classifiedPosts = postRes.posts.map((p) {
       final inLive = livePostIds.contains(p.id);
@@ -898,14 +943,15 @@ class RedditApiService {
       session: session,
       onRefreshSession: onRefreshSession,
     );
-    final res = await _http.get(
+    final res = await _getWithRetry(
       Uri.parse(
         'https://oauth.reddit.com/subreddits/mine/subscriber?limit=100&raw_json=1',
       ),
       headers: headers,
     );
     if (res.statusCode < 200 || res.statusCode >= 300) return const [];
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data =
+        await _decodeJsonOffMainIfLarge(res.body) as Map<String, dynamic>;
     final children = (data['data']?['children'] as List?) ?? const [];
     return children
         .whereType<Map<String, dynamic>>()
@@ -1041,12 +1087,13 @@ class RedditApiService {
       session: session,
       onRefreshSession: onRefreshSession,
     );
-    final res = await _http.get(
+    final res = await _getWithRetry(
       Uri.parse('https://oauth.reddit.com/message/$filter?limit=40&raw_json=1'),
       headers: headers,
     );
     if (res.statusCode < 200 || res.statusCode >= 300) return const [];
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data =
+        await _decodeJsonOffMainIfLarge(res.body) as Map<String, dynamic>;
     final children = (data['data']?['children'] as List?) ?? const [];
     return children
         .whereType<Map<String, dynamic>>()
@@ -1065,9 +1112,10 @@ class RedditApiService {
       session: session,
       onRefreshSession: onRefreshSession,
     );
-    await _http.post(
+    await _postWithTimeout(
       Uri.parse('https://oauth.reddit.com/api/read_all_messages'),
       headers: headers,
+      timeout: const Duration(seconds: 12),
     );
   }
 
@@ -1125,12 +1173,13 @@ class RedditApiService {
       'sort': sort,
       if (sort == 'top' || sort == 'controversial') 't': timeFilter,
     };
-    final res = await _http.get(
+    final res = await _getWithRetry(
       Uri.parse('$host$path').replace(queryParameters: params),
       headers: headers,
     );
     if (res.statusCode < 200 || res.statusCode >= 300) return const [];
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data =
+        await _decodeJsonOffMainIfLarge(res.body) as Map<String, dynamic>;
     final children = (data['data']?['children'] as List?) ?? const [];
     return children
         .whereType<Map<String, dynamic>>()
@@ -1164,11 +1213,12 @@ class RedditApiService {
       'sort': sort,
       if (sort == 'top' || sort == 'controversial') 't': timeFilter,
     };
-    final res = await _http.get(
+    final res = await _getWithRetry(
       Uri.parse('$host$path').replace(queryParameters: params),
       headers: headers,
     );
     if (res.statusCode < 200 || res.statusCode >= 300) return const [];
-    return RedditComment.parseTree(jsonDecode(res.body));
+    final decoded = await _decodeJsonOffMainIfLarge(res.body);
+    return RedditComment.parseTree(decoded);
   }
 }

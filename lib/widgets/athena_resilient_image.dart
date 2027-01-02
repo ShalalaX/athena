@@ -1,4 +1,5 @@
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../services/app_state.dart';
@@ -7,11 +8,21 @@ import '../services/app_state.dart';
 /// candidate URLs (e.g. `preview.redd.it` -> unsigned `i.redd.it/<id>.<ext>` ->
 /// `.jpeg` variant) and finally falls back to the **Wayback Machine** CDX API
 /// for archived or deleted Reddit / Imgur media.
+///
+/// Memory-safe by default:
+/// - For static images, enforces BOTH `memCacheWidth` and `memCacheHeight`
+///   (defaulting height cap to `<= 2048`) so 40MP photos or 12,000px tall
+///   comics never blow up GPU texture RAM.
+/// - For animated GIFs/WebPs (`isAnimated: true`), leaves `memCacheWidth` and
+///   `memCacheHeight` null so Flutter's `ResizeImage` never freezes frame 0.
 class AthenaResilientImage extends StatefulWidget {
   final AppState appState;
   final List<String> candidateUrls;
   final bool enableWaybackFallback;
   final int? memCacheWidth;
+  final int? memCacheHeight;
+  final bool isAnimated;
+  final Map<String, String>? httpHeaders;
   final BoxFit fit;
   final Widget? placeholder;
   final Widget? errorWidget;
@@ -22,6 +33,9 @@ class AthenaResilientImage extends StatefulWidget {
     required this.candidateUrls,
     this.enableWaybackFallback = false,
     this.memCacheWidth,
+    this.memCacheHeight,
+    this.isAnimated = false,
+    this.httpHeaders,
     this.fit = BoxFit.cover,
     this.placeholder,
     this.errorWidget,
@@ -33,6 +47,7 @@ class AthenaResilientImage extends StatefulWidget {
 
 class _AthenaResilientImageState extends State<AthenaResilientImage> {
   int _candidateIndex = 0;
+  int _scheduledFallbackFromIndex = -1;
   String? _waybackUrl;
   bool _checkingWayback = false;
   bool _waybackExhausted = false;
@@ -41,8 +56,9 @@ class _AthenaResilientImageState extends State<AthenaResilientImage> {
   @override
   void didUpdateWidget(covariant AthenaResilientImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.candidateUrls.join('|') != widget.candidateUrls.join('|')) {
+    if (!listEquals(oldWidget.candidateUrls, widget.candidateUrls)) {
       _candidateIndex = 0;
+      _scheduledFallbackFromIndex = -1;
       _waybackUrl = null;
       _checkingWayback = false;
       _waybackExhausted = false;
@@ -50,11 +66,26 @@ class _AthenaResilientImageState extends State<AthenaResilientImage> {
     }
   }
 
+  static bool _looksAnimatedUrl(String url) {
+    final path = (Uri.tryParse(url)?.path ?? url).toLowerCase();
+    return path.endsWith('.gif') ||
+        path.endsWith('.webp') ||
+        url.toLowerCase().contains('giphy.com/media/') ||
+        url.toLowerCase().contains('tenor.com/');
+  }
+
   void _advanceFallback() {
     if (!mounted) return;
     if (_candidateIndex + 1 < widget.candidateUrls.length) {
+      if (_scheduledFallbackFromIndex == _candidateIndex) return;
+      final fromIndex = _candidateIndex;
+      _scheduledFallbackFromIndex = fromIndex;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) setState(() => _candidateIndex++);
+        if (!mounted) return;
+        if (_candidateIndex == fromIndex &&
+            _candidateIndex + 1 < widget.candidateUrls.length) {
+          setState(() => _candidateIndex++);
+        }
       });
       return;
     }
@@ -69,7 +100,6 @@ class _AthenaResilientImageState extends State<AthenaResilientImage> {
 
   Future<void> _lookupWayback() async {
     _checkingWayback = true;
-    // Prefer an unsigned i.redd.it or imgur.com URL for Wayback CDX matching
     final target = widget.candidateUrls.firstWhere(
       (u) =>
           u.toLowerCase().contains('i.redd.it') ||
@@ -128,12 +158,30 @@ class _AthenaResilientImageState extends State<AthenaResilientImage> {
       return buildUnavailableFallback();
     }
 
+    int? effectiveMemW(String url) {
+      if (widget.isAnimated || _looksAnimatedUrl(url)) return null;
+      return widget.memCacheWidth;
+    }
+
+    int? effectiveMemH(String url) {
+      if (widget.isAnimated || _looksAnimatedUrl(url)) return null;
+      if (widget.memCacheHeight != null) return widget.memCacheHeight;
+      if (widget.memCacheWidth != null) {
+        return (widget.memCacheWidth! * 2).clamp(256, 2048);
+      }
+      return null;
+    }
+
     if (_waybackUrl != null && !_waybackFailed) {
+      final url = _waybackUrl!;
       return CachedNetworkImage(
-        imageUrl: _waybackUrl!,
-        memCacheWidth: widget.memCacheWidth,
+        imageUrl: url,
+        httpHeaders: widget.httpHeaders,
+        memCacheWidth: effectiveMemW(url),
+        memCacheHeight: effectiveMemH(url),
         fit: widget.fit,
-        fadeInDuration: const Duration(milliseconds: 110),
+        fadeInDuration: const Duration(milliseconds: 80),
+        fadeOutDuration: Duration.zero,
         placeholder: (_, _) => defaultPlaceholder,
         errorWidget: (_, _, _) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -150,18 +198,21 @@ class _AthenaResilientImageState extends State<AthenaResilientImage> {
       return buildUnavailableFallback();
     }
 
-    final activeUrl = widget.candidateUrls[_candidateIndex];
+    final safeIndex = _candidateIndex.clamp(0, widget.candidateUrls.length - 1);
+    final activeUrl = widget.candidateUrls[safeIndex];
     return CachedNetworkImage(
-      key: ValueKey('resilient_${_candidateIndex}_$activeUrl'),
+      key: ValueKey('resilient_${safeIndex}_$activeUrl'),
       imageUrl: activeUrl,
-      memCacheWidth: widget.memCacheWidth,
+      httpHeaders: widget.httpHeaders,
+      memCacheWidth: effectiveMemW(activeUrl),
+      memCacheHeight: effectiveMemH(activeUrl),
       fit: widget.fit,
-      fadeInDuration: const Duration(milliseconds: 100),
+      fadeInDuration: const Duration(milliseconds: 80),
+      fadeOutDuration: Duration.zero,
       placeholder: (_, _) => defaultPlaceholder,
       errorWidget: (_, _, _) {
         _advanceFallback();
-        if (_candidateIndex + 1 < widget.candidateUrls.length ||
-            _checkingWayback) {
+        if (safeIndex + 1 < widget.candidateUrls.length || _checkingWayback) {
           return defaultPlaceholder;
         }
         return buildUnavailableFallback();

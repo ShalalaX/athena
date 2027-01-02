@@ -504,6 +504,14 @@ class _SpoofClientOAuthWebViewState extends State<_SpoofClientOAuthWebView> {
   }
 
   @override
+  void dispose() {
+    _controller
+      ..setNavigationDelegate(NavigationDelegate())
+      ..loadRequest(Uri.parse('about:blank'));
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(

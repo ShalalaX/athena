@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../theme/athena_themes.dart';
 
-/// Lightweight zero-dependency pulsing skeleton loader for feeds and profiles.
+/// Lightweight zero-rebuild pulsing skeleton loader for feeds and profiles.
+/// Uses a single compositor `FadeTransition` inside `RepaintBoundary` so zero
+/// widgets rebuild per frame.
 class AthenaFeedSkeleton extends StatefulWidget {
   final AthenaThemePalette palette;
   final int count;
@@ -20,6 +22,7 @@ class AthenaFeedSkeleton extends StatefulWidget {
 class _AthenaFeedSkeletonState extends State<AthenaFeedSkeleton>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+  late final Animation<double> _opacity;
 
   @override
   void initState() {
@@ -28,6 +31,9 @@ class _AthenaFeedSkeletonState extends State<AthenaFeedSkeleton>
       vsync: this,
       duration: const Duration(milliseconds: 1100),
     )..repeat(reverse: true);
+    _opacity = Tween<double>(begin: 0.45, end: 0.92).animate(
+      CurvedAnimation(parent: _controller, curve: Curves.easeInOut),
+    );
   }
 
   @override
@@ -38,13 +44,11 @@ class _AthenaFeedSkeletonState extends State<AthenaFeedSkeleton>
 
   @override
   Widget build(BuildContext context) {
-    final base = widget.palette.elevated;
-    return AnimatedBuilder(
-      animation: _controller,
-      builder: (_, _) {
-        final alpha = 0.45 + (_controller.value * 0.45);
-        final bone = base.withValues(alpha: alpha);
-        return ListView.separated(
+    final bone = widget.palette.elevated;
+    return RepaintBoundary(
+      child: FadeTransition(
+        opacity: _opacity,
+        child: ListView.separated(
           physics: const NeverScrollableScrollPhysics(),
           itemCount: widget.count,
           separatorBuilder: (_, _) => Divider(
@@ -85,8 +89,8 @@ class _AthenaFeedSkeletonState extends State<AthenaFeedSkeleton>
               ],
             ),
           ),
-        );
-      },
+        ),
+      ),
     );
   }
 

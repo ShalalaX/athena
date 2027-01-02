@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
@@ -11,11 +13,9 @@ import '../widgets/inline_feed_video_player.dart';
 
 /// Fullscreen Athena Media Viewer supporting:
 /// - Single images, Reddit galleries, `v.redd.it` videos, Redgifs, and Giphy MP4
-/// - Morphe `Tune Boost image dismissal` (sensitivity 12..100: flick + 10-15% drag)
-/// - Morphe `Automatically undelete Imgur images` (Wayback Machine CDX fallback)
-/// - Morphe `Fix Redgifs API` (fresh temporary token resolution)
-/// - Morphe `Fix Boost video rewind back buffer` (instant -10s / -30s rewind)
-/// - Morphe `Fix missing audio in video downloads` + visible completion notification
+/// - Lifecycle-safe ExoPlayer teardown on background & seamless resume-seek
+/// - DPR-capped image decoding (prevents 40MP GPU texture OOMs)
+/// - Automatic fallback from failed GIF MP4 video back to animated GIF image
 class MediaViewerScreen extends StatefulWidget {
   final AppState appState;
   final String mediaUrl;
@@ -42,10 +42,11 @@ class MediaViewerScreen extends StatefulWidget {
   State<MediaViewerScreen> createState() => _MediaViewerScreenState();
 }
 
-class _MediaViewerScreenState extends State<MediaViewerScreen> {
+class _MediaViewerScreenState extends State<MediaViewerScreen>
+    with WidgetsBindingObserver {
   late PageController _pageController;
+  final ValueNotifier<double> _dragOffsetY = ValueNotifier<double>(0);
   int _currentIndex = 0;
-  double _dragOffsetY = 0;
   bool _showOverlay = true;
   bool _downloading = false;
 
@@ -54,24 +55,72 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   bool _videoLoading = false;
   String? _videoError;
   bool _muted = false;
+  bool _shouldUseVideo = false;
+  bool _fellBackToImage = false;
+  Duration _savedPosition = Duration.zero;
+  int _videoInitEpoch = 0;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _currentIndex = widget.initialIndex;
     _pageController = PageController(initialPage: widget.initialIndex);
-    if (widget.isVideo ||
-        widget.mediaUrl.contains('redgifs.com') ||
-        (widget.appState.morphe.fastGiphyMp4Loading &&
-            widget.mediaUrl.contains('giphy.com'))) {
+
+    final lowerUrl = widget.mediaUrl.toLowerCase();
+    final isExplicitVideoUrl = lowerUrl.endsWith('.mp4') ||
+        lowerUrl.endsWith('.m3u8') ||
+        lowerUrl.contains('v.redd.it') ||
+        lowerUrl.contains('redgifs.com');
+
+    _shouldUseVideo = widget.isVideo || isExplicitVideoUrl;
+    if (_shouldUseVideo) {
       _initVideo();
     }
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_shouldUseVideo || _fellBackToImage) return;
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      // Save position and tear down MediaCodec surface before Android destroys it
+      final ctrl = _videoController;
+      if (ctrl != null) {
+        if (ctrl.value.isInitialized) {
+          _savedPosition = ctrl.value.position;
+        }
+        _disposeVideoController();
+        if (mounted) setState(() {});
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      if (_videoController == null && !_videoLoading && _videoError == null) {
+        Future.delayed(const Duration(milliseconds: 220), () {
+          if (mounted && _videoController == null && !_videoLoading) {
+            _initVideo(seekTo: _savedPosition);
+          }
+        });
+      }
+    }
+  }
+
+  void _disposeVideoController() {
+    _videoInitEpoch++;
+    final ctrl = _videoController;
+    _videoController = null;
+    if (ctrl != null) {
+      unawaited(ctrl.pause().catchError((_) {}));
+      unawaited(ctrl.dispose().catchError((_) {}));
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _dragOffsetY.dispose();
     _pageController.dispose();
-    _videoController?.dispose();
+    _disposeVideoController();
     super.dispose();
   }
 
@@ -82,16 +131,23 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
           ? (item.canonicalUrl ?? item.url)
           : item.url;
     }
+    if (_fellBackToImage &&
+        widget.fallbackMediaUrl != null &&
+        widget.fallbackMediaUrl!.startsWith('http')) {
+      return widget.fallbackMediaUrl!;
+    }
     return widget.mediaUrl;
   }
 
-  Future<void> _initVideo() async {
+  Future<void> _initVideo({Duration? seekTo}) async {
     InlineVideoCoordinator.releaseAll();
+    final epoch = ++_videoInitEpoch;
     setState(() {
       _videoLoading = true;
       _videoError = null;
     });
 
+    VideoPlayerController? readyController;
     try {
       var resolvedUrl = widget.mediaUrl;
       if (resolvedUrl.contains('redgifs.com') &&
@@ -107,17 +163,20 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             GiphyResolverService.directMp4Url(resolvedUrl) ?? resolvedUrl;
       }
 
+      if (!mounted || epoch != _videoInitEpoch) return;
+
       final candidates = <String>[
         resolvedUrl,
         if (widget.fallbackMediaUrl != null &&
             widget.fallbackMediaUrl!.startsWith('http') &&
-            widget.fallbackMediaUrl != resolvedUrl)
+            widget.fallbackMediaUrl != resolvedUrl &&
+            !widget.fallbackMediaUrl!.toLowerCase().endsWith('.gif'))
           widget.fallbackMediaUrl!,
       ];
 
-      VideoPlayerController? readyController;
       Object? lastErr;
       for (final candidate in candidates) {
+        if (!mounted || epoch != _videoInitEpoch) return;
         final controller = VideoPlayerController.networkUrl(
           Uri.parse(candidate),
           httpHeaders: {
@@ -126,21 +185,31 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         );
         try {
           await controller.initialize();
+          if (!mounted || epoch != _videoInitEpoch) {
+            unawaited(controller.dispose().catchError((_) {}));
+            return;
+          }
           readyController = controller;
           break;
         } catch (e) {
           lastErr = e;
-          controller.dispose();
+          unawaited(controller.dispose().catchError((_) {}));
         }
       }
 
       if (readyController == null) {
         throw lastErr ?? Exception('Unable to initialize video stream');
       }
+
       await readyController.setLooping(true);
+      await readyController.setVolume(_muted ? 0.0 : 1.0);
+      if (seekTo != null && seekTo > Duration.zero) {
+        await readyController.seekTo(seekTo);
+      }
       await readyController.play();
-      if (!mounted) {
-        readyController.dispose();
+
+      if (!mounted || epoch != _videoInitEpoch) {
+        unawaited(readyController.dispose().catchError((_) {}));
         return;
       }
       setState(() {
@@ -148,7 +217,25 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         _videoLoading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (readyController != null) {
+        unawaited(readyController.dispose().catchError((_) {}));
+      }
+      if (!mounted || epoch != _videoInitEpoch) return;
+      // If a GIF/image fallback URL is available, gracefully fall back to image mode
+      final fallback = widget.fallbackMediaUrl;
+      if (fallback != null &&
+          fallback.startsWith('http') &&
+          (fallback.toLowerCase().contains('.gif') ||
+              fallback.toLowerCase().contains('.webp') ||
+              fallback.toLowerCase().contains('.png') ||
+              fallback.toLowerCase().contains('.jpg'))) {
+        setState(() {
+          _videoLoading = false;
+          _videoError = null;
+          _fellBackToImage = true;
+        });
+        return;
+      }
       setState(() {
         _videoLoading = false;
         _videoError = 'Video could not be played inline: $e';
@@ -181,7 +268,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   }
 
   void _onVerticalDragEnd(DragEndDetails details) {
-    final screenH = MediaQuery.of(context).size.height;
+    final screenH = MediaQuery.sizeOf(context).height;
     final sensitivity = widget.appState.morphe.imageDismissSensitivity;
     final backFactor = ImageDismissTuningHelper.backFactor(sensitivity);
     final flingEnabled = ImageDismissTuningHelper.isFlingEnabled(sensitivity);
@@ -189,129 +276,146 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         ImageDismissTuningHelper.flingVelocityThreshold(sensitivity);
 
     final velocity = details.velocity.pixelsPerSecond.dy.abs();
-    final distanceRatio = _dragOffsetY.abs() / screenH;
+    final dragY = _dragOffsetY.value;
+    final distanceRatio = dragY.abs() / screenH;
 
     final shouldDismiss = distanceRatio >= backFactor ||
-        (flingEnabled && velocity >= flingVelocity && _dragOffsetY.abs() > 24);
+        (flingEnabled && velocity >= flingVelocity && dragY.abs() > 24);
 
     if (shouldDismiss) {
       Navigator.of(context).pop();
     } else {
-      setState(() => _dragOffsetY = 0);
+      _dragOffsetY.value = 0;
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final opacity =
-        (1.0 - (_dragOffsetY.abs() / 420.0)).clamp(0.25, 1.0);
-    final isVideoMode = _videoController != null || _videoLoading || _videoError != null;
+    final isVideoMode = !_fellBackToImage &&
+        (_videoController != null || _videoLoading || _videoError != null);
+    final mediaBody = isVideoMode
+        ? _buildVideoBody()
+        : widget.galleryItems.isNotEmpty
+            ? _buildGalleryBody()
+            : _buildSingleImage(0, _activeUrl);
+    final topPad = MediaQuery.paddingOf(context).top;
+    final bottomPad = MediaQuery.paddingOf(context).bottom;
 
-    return Scaffold(
-      backgroundColor: Colors.black.withValues(alpha: opacity),
-      body: GestureDetector(
-        onTap: () => setState(() => _showOverlay = !_showOverlay),
-        onVerticalDragUpdate: (d) =>
-            setState(() => _dragOffsetY += d.delta.dy),
-        onVerticalDragEnd: _onVerticalDragEnd,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            Transform.translate(
-              offset: Offset(0, _dragOffsetY),
-              child: isVideoMode
-                  ? _buildVideoBody()
-                  : widget.galleryItems.isNotEmpty
-                      ? _buildGalleryBody()
-                      : _buildSingleImage(0, widget.mediaUrl),
-            ),
+    return ValueListenableBuilder<double>(
+      valueListenable: _dragOffsetY,
+      child: mediaBody,
+      builder: (context, dragY, child) {
+        final opacity = (1.0 - (dragY.abs() / 420.0)).clamp(0.25, 1.0);
+        return Scaffold(
+          backgroundColor: Colors.black.withValues(alpha: opacity),
+          body: GestureDetector(
+            onTap: () => setState(() => _showOverlay = !_showOverlay),
+            onVerticalDragUpdate: (d) => _dragOffsetY.value += d.delta.dy,
+            onVerticalDragEnd: _onVerticalDragEnd,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Transform.translate(
+                  offset: Offset(0, dragY),
+                  child: child,
+                ),
 
-            // Top Chrome
-            if (_showOverlay)
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: Container(
-                  padding: EdgeInsets.only(
-                    top: MediaQuery.of(context).padding.top + 4,
-                    left: 8,
-                    right: 8,
-                    bottom: 8,
-                  ),
-                  decoration: const BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [Colors.black87, Colors.transparent],
+                if (_showOverlay)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: Container(
+                      padding: EdgeInsets.only(
+                        top: topPad + 4,
+                        left: 8,
+                        right: 8,
+                        bottom: 8,
+                      ),
+                      decoration: const BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [Colors.black87, Colors.transparent],
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          IconButton(
+                            icon: const Icon(
+                              Icons.close_rounded,
+                              color: Colors.white,
+                            ),
+                            onPressed: () => Navigator.of(context).pop(),
+                          ),
+                          Expanded(
+                            child: Text(
+                              widget.galleryItems.isNotEmpty
+                                  ? '${_currentIndex + 1} / ${widget.galleryItems.length}  ${widget.title ?? ''}'
+                                  : (widget.title ?? 'Media'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Download',
+                            icon: _downloading
+                                ? const SizedBox(
+                                    width: 20,
+                                    height: 20,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(
+                                    Icons.download_rounded,
+                                    color: Colors.white,
+                                  ),
+                            onPressed: _downloadActiveMedia,
+                          ),
+                          IconButton(
+                            tooltip: 'Share',
+                            icon: const Icon(
+                              Icons.share_rounded,
+                              color: Colors.white,
+                            ),
+                            onPressed: () => Share.share(_activeUrl),
+                          ),
+                          IconButton(
+                            tooltip: 'Archive & link options',
+                            icon: const Icon(
+                              Icons.more_vert_rounded,
+                              color: Colors.white,
+                            ),
+                            onPressed: () => showArchiveLinkContextMenu(
+                              context: context,
+                              appState: widget.appState,
+                              url: _activeUrl,
+                              title: widget.title,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                  child: Row(
-                    children: [
-                      IconButton(
-                        icon: const Icon(Icons.close_rounded, color: Colors.white),
-                        onPressed: () => Navigator.of(context).pop(),
-                      ),
-                      Expanded(
-                        child: Text(
-                          widget.galleryItems.isNotEmpty
-                              ? '${_currentIndex + 1} / ${widget.galleryItems.length}  ${widget.title ?? ''}'
-                              : (widget.title ?? 'Media'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Download',
-                        icon: _downloading
-                            ? const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : const Icon(Icons.download_rounded,
-                                color: Colors.white),
-                        onPressed: _downloadActiveMedia,
-                      ),
-                      IconButton(
-                        tooltip: 'Share',
-                        icon: const Icon(Icons.share_rounded, color: Colors.white),
-                        onPressed: () => Share.share(_activeUrl),
-                      ),
-                      IconButton(
-                        tooltip: 'Archive & link options',
-                        icon: const Icon(Icons.more_vert_rounded,
-                            color: Colors.white),
-                        onPressed: () => showArchiveLinkContextMenu(
-                          context: context,
-                          appState: widget.appState,
-                          url: _activeUrl,
-                          title: widget.title,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
 
-            // Video controls overlay with Morphe 30s instant rewind
-            if (_showOverlay && _videoController != null)
-              Positioned(
-                left: 16,
-                right: 16,
-                bottom: MediaQuery.of(context).padding.bottom + 16,
-                child: _buildVideoControls(),
-              ),
-          ],
-        ),
-      ),
+                if (_showOverlay && _videoController != null)
+                  Positioned(
+                    left: 16,
+                    right: 16,
+                    bottom: bottomPad + 16,
+                    child: _buildVideoControls(),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -328,6 +432,11 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         (widget.appState.morphe.autoUndeleteImgurImages &&
             url.toLowerCase().contains('imgur.com'));
 
+    // Cap decoded GPU texture size based on screen DPR (prevents 40MP OOM/GPU hang)
+    final size = MediaQuery.sizeOf(context);
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final maxDim = (size.width * dpr * 1.5).round().clamp(1080, 2048);
+
     return InteractiveViewer(
       minScale: 0.8,
       maxScale: 5.0,
@@ -336,13 +445,19 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
           appState: widget.appState,
           candidateUrls: candidates,
           enableWaybackFallback: allowWayback,
+          memCacheWidth: maxDim,
+          memCacheHeight: 2048,
+          httpHeaders: {'User-Agent': widget.appState.spoofConfig.userAgent},
           fit: BoxFit.contain,
           placeholder: const Center(child: CircularProgressIndicator()),
           errorWidget: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.broken_image_outlined,
-                  color: Colors.white54, size: 48),
+              const Icon(
+                Icons.broken_image_outlined,
+                color: Colors.white54,
+                size: 48,
+              ),
               const SizedBox(height: 10),
               Text(
                 allowWayback
@@ -358,6 +473,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   }
 
   Widget _buildGalleryBody() {
+    final bottomPad = MediaQuery.paddingOf(context).bottom;
     return PageView.builder(
       controller: _pageController,
       itemCount: widget.galleryItems.length,
@@ -372,7 +488,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               Positioned(
                 left: 16,
                 right: 16,
-                bottom: MediaQuery.of(context).padding.bottom + 18,
+                bottom: bottomPad + 18,
                 child: Container(
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
@@ -407,7 +523,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         ),
       );
     }
-    final ctrl = _videoController!;
+    final ctrl = _videoController;
+    if (ctrl == null || !ctrl.value.isInitialized) {
+      return const Center(child: CircularProgressIndicator());
+    }
     return Center(
       child: AspectRatio(
         aspectRatio: ctrl.value.aspectRatio > 0 ? ctrl.value.aspectRatio : 16 / 9,
@@ -444,11 +563,16 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                 children: [
                   IconButton(
                     tooltip: 'Rewind 30s (Morphe back-buffer)',
-                    icon: const Icon(Icons.replay_30_rounded,
-                        color: Colors.white),
+                    icon: const Icon(
+                      Icons.replay_30_rounded,
+                      color: Colors.white,
+                    ),
                     onPressed: () {
-                      final target = value.position - const Duration(seconds: 30);
-                      ctrl.seekTo(target < Duration.zero ? Duration.zero : target);
+                      final target =
+                          value.position - const Duration(seconds: 30);
+                      ctrl.seekTo(
+                        target < Duration.zero ? Duration.zero : target,
+                      );
                     },
                   ),
                   IconButton(
@@ -470,7 +594,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                   IconButton(
                     tooltip: _muted ? 'Unmute' : 'Mute',
                     icon: Icon(
-                      _muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                      _muted
+                          ? Icons.volume_off_rounded
+                          : Icons.volume_up_rounded,
                       color: Colors.white,
                     ),
                     onPressed: () {

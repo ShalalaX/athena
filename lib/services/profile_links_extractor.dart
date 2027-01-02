@@ -87,6 +87,10 @@ class ProfileLinksExtractor {
     'course',
   };
 
+  static final RegExp _trailingPunctRegex = RegExp(r'[.,;:!?)]+$');
+  static final RegExp _leadingWwwRegex = RegExp(r'^www\.');
+  static final RegExp _trailingSlashRegex = RegExp(r'/$');
+
   static ProfileLinksResult extract({
     required String username,
     Map<String, dynamic>? about,
@@ -100,7 +104,7 @@ class ProfileLinksExtractor {
     }
 
     void registerUrl(String rawUrl, String source, {String? explicitHandle}) {
-      var clean = rawUrl.trim().replaceAll(RegExp(r'[.,;:!?)]+$'), '');
+      var clean = rawUrl.trim().replaceAll(_trailingPunctRegex, '');
       if (!clean.toLowerCase().startsWith('http://') &&
           !clean.toLowerCase().startsWith('https://')) {
         clean = 'https://$clean';
@@ -111,7 +115,7 @@ class ProfileLinksExtractor {
       if (_isIgnoredHost(host)) return;
 
       final normalizedKey =
-          '${host.replaceFirst(RegExp(r'^www\.'), '')}${uri.path.replaceFirst(RegExp(r'/$'), '').toLowerCase()}';
+          '${host.replaceFirst(_leadingWwwRegex, '')}${uri.path.replaceFirst(_trailingSlashRegex, '').toLowerCase()}';
       if (byNormalizedUrl.containsKey(normalizedKey)) return;
 
       final meta = _classifyPlatform(uri);
