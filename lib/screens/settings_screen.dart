@@ -542,7 +542,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
                 // --- APPEARANCE & THEME ENGINE ---
                 if (_matches(
-                    'Appearance Themes Liquid Glass Accent Midnight Black Outrun Compact Bold')) ...[
+                    'Appearance Themes Liquid Glass Accent Midnight Black Outrun Compact Bold Hide Username Profile Privacy')) ...[
                   const SizedBox(height: 16),
                   _sectionLabel('Appearance & Theme Engine'),
                   Card(
@@ -759,6 +759,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           title: const Text('Vote arrows use theme accent'),
                           value: state.voteArrowsUseAccent,
                           onChanged: state.setVoteArrowsUseAccent,
+                        ),
+                        const Divider(indent: 56),
+                        SwitchListTile(
+                          secondary: const IosIconBadge(
+                            icon: Icons.visibility_off_rounded,
+                            color: Color(0xFF8E8E93),
+                          ),
+                          title: const Text('Hide username'),
+                          subtitle: const Text(
+                            'Shows "Account" instead of your username in the tab bar and Account header',
+                          ),
+                          value: state.hideUsername,
+                          onChanged: state.setHideUsername,
                         ),
                       ],
                     ),
@@ -1257,7 +1270,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             style: TextStyle(fontWeight: FontWeight.w700),
                           ),
                           subtitle: const Text(
-                            'v2.0.0 • Spoof Client OAuth • uBlock Shield Browser • Wayback & Native Removal Scanner • 48 Morphe Tweaks',
+                            'v2.1.0 • Spoof Client OAuth • uBlock Shield Browser • Wayback & Native Removal Scanner • 48 Morphe Tweaks',
                           ),
                         ),
                         const Divider(indent: 56),

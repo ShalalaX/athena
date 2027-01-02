@@ -78,6 +78,7 @@ class AppState extends ChangeNotifier {
   static const String _keyBlurSpoilers = 'athena_blur_spoilers';
   static const String _keyCollapsePinned = 'athena_collapse_pinned';
   static const String _keyVoteArrowsAccent = 'athena_vote_arrows_accent';
+  static const String _keyHideUsername = 'athena_hide_username';
   static const String _keyFavorites = 'athena_favorite_subreddits';
   static const String _keyCustomMultis = 'athena_custom_multireddits';
   static const String _keyRecentSubreddits = 'athena_recent_subreddits';
@@ -156,6 +157,7 @@ class AppState extends ChangeNotifier {
   bool _blurSpoilers = true;
   bool _collapsePinnedComments = true;
   bool _voteArrowsUseAccent = false;
+  bool _hideUsername = false;
 
   // Browser + uBlock Shield (In-App Browser is the DEFAULT!)
   bool _useInAppBrowser = true;
@@ -298,6 +300,7 @@ class AppState extends ChangeNotifier {
   bool get blurSpoilers => _blurSpoilers;
   bool get collapsePinnedComments => _collapsePinnedComments;
   bool get voteArrowsUseAccent => _voteArrowsUseAccent;
+  bool get hideUsername => _hideUsername;
 
   bool get useInAppBrowser => _useInAppBrowser;
   bool get ublockEnabled => _ublockEnabled;
@@ -393,6 +396,7 @@ class AppState extends ChangeNotifier {
     _blurSpoilers = _prefs!.getBool(_keyBlurSpoilers) ?? true;
     _collapsePinnedComments = _prefs!.getBool(_keyCollapsePinned) ?? true;
     _voteArrowsUseAccent = _prefs!.getBool(_keyVoteArrowsAccent) ?? false;
+    _hideUsername = _prefs!.getBool(_keyHideUsername) ?? false;
 
     _customApiEnabled = _prefs!.getBool(_keyCustomApiEnabled) ?? false;
     _customApiBaseUrl = _prefs!.getString(_keyCustomApiBaseUrl) ?? '';
@@ -911,6 +915,13 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setHideUsername(bool value) async {
+    _hideUsername = value;
+    await _prefs?.setBool(_keyHideUsername, value);
+    _bumpShell();
+    notifyListeners();
+  }
+
   Future<void> addCustomMultireddit({
     required String name,
     required List<String> subreddits,
@@ -1271,6 +1282,7 @@ class AppState extends ChangeNotifier {
       'inlineVideoAutoplay': _inlineVideoAutoplay.name,
       'compactPosts': _compactPosts,
       'boldPostTitles': _boldPostTitles,
+      'hideUsername': _hideUsername,
       'useInAppBrowser': _useInAppBrowser,
       'ublock': {
         'enabled': _ublockEnabled,

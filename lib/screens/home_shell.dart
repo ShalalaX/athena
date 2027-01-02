@@ -218,7 +218,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   List<(IconData, IconData, String)> _buildTabs() {
     final user = widget.appState.activeSession?.username;
-    final accountLabel = (user != null && user.isNotEmpty)
+    final showUser =
+        !widget.appState.hideUsername && user != null && user.isNotEmpty;
+    final accountLabel = showUser
         ? (user.length > 10 ? '${user.substring(0, 9)}…' : user)
         : 'Account';
     return [

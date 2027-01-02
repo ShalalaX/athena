@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:athena/models/morphe_settings.dart';
 import 'package:athena/models/reddit_models.dart';
 import 'package:athena/models/spoof_client_config.dart';
@@ -8,11 +10,13 @@ import 'package:athena/screens/spoof_client_setup_screen.dart';
 import 'package:athena/screens/subscriptions_screen.dart';
 import 'package:athena/services/app_state.dart';
 import 'package:athena/services/custom_json_endpoint_service.dart';
+import 'package:athena/services/media_dedupe_service.dart';
 import 'package:athena/services/morphe_patch_services.dart';
 import 'package:athena/services/openapi_discovery_service.dart';
 import 'package:athena/services/profile_links_extractor.dart';
 import 'package:athena/services/reddit_api_service.dart';
 import 'package:athena/services/reddit_auth_service.dart';
+import 'package:athena/services/subreddit_search_ranker.dart';
 import 'package:athena/services/ublock_engine.dart';
 import 'package:athena/theme/athena_themes.dart';
 import 'package:athena/widgets/athena_resilient_image.dart';
@@ -22,6 +26,8 @@ import 'package:athena/widgets/sort_sheet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -1029,6 +1035,300 @@ paths:
       expect(resolveThreadDepthColors('ocean').length, 6);
       expect(iconForRedditSort('top'), Icons.emoji_events_rounded);
       expect(iconForRedditSort('hot'), Icons.local_fire_department_rounded);
+    });
+  });
+
+  group('Athena 2.1 Hide Username, Dedupe, Pagination & Fuzzy Search', () {
+    testWidgets('hideUsername hides signed-in username in HomeShell tab bar and persists', (tester) async {
+      final session = RedditSession(
+        username: 'athena_user',
+        accessToken: 'tok_123',
+        refreshToken: 'ref_123',
+        expiresAt: DateTime.now().add(const Duration(hours: 1)),
+      );
+      SharedPreferences.setMockInitialValues({
+        'athena_reddit_sessions': jsonEncode([session.toJson()]),
+        'athena_active_username': 'athena_user',
+      });
+      final appState = AppState();
+      await appState.init();
+
+      expect(appState.hideUsername, isFalse);
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<int>(
+          valueListenable: appState.shellRevision,
+          builder: (_, _, _) => MaterialApp(
+            theme: appState.palette.toThemeData(),
+            home: HomeShell(appState: appState),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Default: shows truncated username in tab bar
+      expect(find.text('athena_us…'), findsOneWidget);
+      expect(find.text('Account'), findsNothing);
+
+      // Enable Hide Username
+      await appState.setHideUsername(true);
+      await tester.pump();
+      expect(find.text('Account'), findsOneWidget);
+      expect(find.text('athena_us…'), findsNothing);
+
+      // Verify persistence across AppState reload
+      final reloaded = AppState();
+      await reloaded.init();
+      expect(reloaded.hideUsername, isTrue);
+    });
+
+    test('MediaDedupeService collapses canonical duplicates, crossposts, and visual dHash matches', () {
+      RedditPost makeImgPost({
+        required String id,
+        required String title,
+        required String url,
+        int w = 1080,
+        int h = 1350,
+      }) {
+        return RedditPost.fromJson({
+          'kind': 't3',
+          'data': {
+            'id': id,
+            'name': 't3_$id',
+            'title': title,
+            'author': 'tester',
+            'subreddit': 'pics',
+            'url': url,
+            'permalink': '/r/pics/comments/$id/test/',
+            'post_hint': 'image',
+            'preview': {
+              'images': [
+                {
+                  'source': {'url': url, 'width': w, 'height': h},
+                },
+              ],
+            },
+          },
+        });
+      }
+
+      final p1 = makeImgPost(
+        id: 'p1',
+        title: 'Sunset over the lake tonight',
+        url: 'https://i.redd.it/abc12345.jpg',
+      );
+      // Same canonical ID via preview.redd.it with query string
+      final p2 = makeImgPost(
+        id: 'p2',
+        title: 'Completely different title',
+        url: 'https://preview.redd.it/abc12345.jpg?width=640&s=xyz',
+      );
+      // Crosspost re-upload: different i.redd.it ID, same title + exact dimensions
+      final p3 = makeImgPost(
+        id: 'p3',
+        title: 'Sunset over the lake tonight!',
+        url: 'https://i.redd.it/newupload99.jpg',
+      );
+      // Different upload & different title, but visually near-identical dHash
+      final p4 = makeImgPost(
+        id: 'p4',
+        title: 'Another subreddit caption',
+        url: 'https://i.redd.it/reencoded88.jpg',
+        w: 800,
+        h: 1000,
+      );
+      // Distinct image
+      final p5 = makeImgPost(
+        id: 'p5',
+        title: 'Morning coffee',
+        url: 'https://i.redd.it/distinct77.jpg',
+        w: 900,
+        h: 900,
+      );
+
+      // Build two nearly identical 9x8 gradients and one inverted gradient
+      final gradA = List<int>.generate(72, (i) => ((i % 9) * 28).clamp(0, 255));
+      final gradNear = List<int>.from(gradA);
+      gradNear[0] = 250; // flip just 1 bit
+      final gradOpposite =
+          List<int>.generate(72, (i) => (255 - (i % 9) * 28).clamp(0, 255));
+
+      final hA = MediaDedupeService.computeDHashFromLuminance(gradA);
+      final hNear = MediaDedupeService.computeDHashFromLuminance(gradNear);
+      final hOpp = MediaDedupeService.computeDHashFromLuminance(gradOpposite);
+
+      expect(MediaDedupeService.hammingDistance(hA, hNear), lessThanOrEqualTo(2));
+      expect(MediaDedupeService.hammingDistance(hA, hOpp), greaterThan(30));
+
+      final result = MediaDedupeService.filterUniqueMedia(
+        [p1, p2, p3, p4, p5],
+        visualHashes: {'p1': hA, 'p4': hNear, 'p5': hOpp},
+      );
+
+      expect(result.unique.map((p) => p.id).toList(), ['p1', 'p5']);
+      expect(result.duplicateCount, 3);
+    });
+
+    test('SubredditSearchRanker provides Google-style exact, spacing, and typo closest match', () {
+      const candidates = [
+        RedditSubreddit(
+          name: 'androidgaming',
+          title: 'Android Gaming',
+          description: 'Games on Android',
+          subscribers: 320000,
+          over18: false,
+        ),
+        RedditSubreddit(
+          name: 'androidapps',
+          title: 'Android Apps',
+          description: 'Best apps for Android',
+          subscribers: 410000,
+          over18: false,
+        ),
+        RedditSubreddit(
+          name: 'FlutterDev',
+          title: 'Flutter Dev',
+          description: 'Flutter UI toolkit',
+          subscribers: 150000,
+          over18: false,
+        ),
+      ];
+
+      // Typo query ("androdapps") -> closest match r/androidapps + typo flag
+      final typo = SubredditSearchRanker.rank(
+        query: 'androdapps',
+        candidates: candidates,
+      );
+      expect(typo.bestMatch?.name, 'androidapps');
+      expect(typo.isTypoCorrection, isTrue);
+
+      // Spaced query ("android apps") -> exact compact match r/androidapps
+      final spaced = SubredditSearchRanker.rank(
+        query: 'android apps',
+        candidates: candidates,
+      );
+      expect(spaced.bestMatch?.name, 'androidapps');
+      expect(spaced.isTypoCorrection, isFalse);
+      expect(spaced.ranked.first.name, 'androidapps');
+    });
+
+    test('RedditApiService paginated user & search endpoints forward after cursors and parse autocomplete', () async {
+      final seenUris = <Uri>[];
+      final mockClient = MockClient((req) async {
+        seenUris.add(req.url);
+        if (req.url.path.contains('subreddit_autocomplete_v2')) {
+          return http.Response(
+            jsonEncode({
+              'data': {
+                'children': [
+                  {
+                    'kind': 't5',
+                    'data': {
+                      'display_name': 'FlutterDev',
+                      'title': 'Flutter Dev',
+                      'public_description': 'Flutter community',
+                      'subscribers': 145000,
+                    },
+                  },
+                ],
+              },
+            }),
+            200,
+          );
+        }
+        if (req.url.path.contains('/subreddits/search')) {
+          return http.Response(
+            jsonEncode({
+              'data': {
+                'after': 't5_nextcursor',
+                'children': [
+                  {
+                    'kind': 't5',
+                    'data': {
+                      'display_name': 'androidapps',
+                      'subscribers': 400000,
+                    },
+                  },
+                ],
+              },
+            }),
+            200,
+          );
+        }
+        return http.Response(
+          jsonEncode({
+            'data': {
+              'after': 't3_page2cursor',
+              'children': [
+                {
+                  'kind': 't3',
+                  'data': {
+                    'id': 'post_a',
+                    'name': 't3_post_a',
+                    'title': 'Paginated Post',
+                    'author': 'tester',
+                    'subreddit': 'FlutterDev',
+                    'permalink': '/r/FlutterDev/comments/post_a/test/',
+                  },
+                },
+              ],
+            },
+          }),
+          200,
+        );
+      });
+
+      final api = RedditApiService(client: mockClient);
+      const cfg = SpoofClientConfig();
+      Future<RedditSession?> noopRefresh() async => null;
+
+      final userPage = await api.fetchUserPostsPage(
+        username: 'tester',
+        section: 'submitted',
+        limit: 50,
+        after: 't3_prev',
+        config: cfg,
+        session: null,
+        onRefreshSession: noopRefresh,
+      );
+      expect(userPage.posts.length, 1);
+      expect(userPage.after, 't3_page2cursor');
+      expect(seenUris.last.queryParameters['after'], 't3_prev');
+      expect(seenUris.last.queryParameters['limit'], '50');
+
+      final searchPosts = await api.searchPostsPage(
+        query: 'flutter',
+        limit: 30,
+        after: 't3_s1',
+        config: cfg,
+        session: null,
+        onRefreshSession: noopRefresh,
+      );
+      expect(searchPosts.posts.length, 1);
+      expect(searchPosts.after, 't3_page2cursor');
+      expect(seenUris.last.queryParameters['after'], 't3_s1');
+
+      final searchSubs = await api.searchSubredditsPage(
+        query: 'android',
+        limit: 30,
+        after: 't5_s1',
+        config: cfg,
+        session: null,
+        onRefreshSession: noopRefresh,
+      );
+      expect(searchSubs.subreddits.length, 1);
+      expect(searchSubs.after, 't5_nextcursor');
+      expect(seenUris.last.queryParameters['after'], 't5_s1');
+
+      final auto = await api.autocompleteSubreddits(
+        query: 'r/flutt',
+        config: cfg,
+        session: null,
+        onRefreshSession: noopRefresh,
+      );
+      expect(auto.length, 1);
+      expect(auto.first.name, 'FlutterDev');
+      expect(seenUris.last.queryParameters['query'], 'flutt');
     });
   });
 }

@@ -993,8 +993,12 @@ class RedditApiService {
         .toList();
   }
 
-  Future<List<RedditSubreddit>> searchSubreddits({
+  Future<({List<RedditSubreddit> subreddits, String? after})>
+      searchSubredditsPage({
     required String query,
+    int limit = 30,
+    String? after,
+    bool includeOver18 = false,
     required SpoofClientConfig config,
     required RedditSession? session,
     required Future<RedditSession?> Function() onRefreshSession,
@@ -1009,31 +1013,101 @@ class RedditApiService {
       session: session,
       onRefreshSession: onRefreshSession,
     );
-    final uri = Uri.parse('$host$path').replace(
+    final params = <String, String>{
+      'q': query,
+      'limit': '${limit.clamp(1, 100)}',
+      'include_over_18': includeOver18 ? 'true' : 'false',
+      'raw_json': '1',
+      if (after != null && after.isNotEmpty) 'after': after,
+    };
+    final uri = Uri.parse('$host$path').replace(queryParameters: params);
+    final res = await _getWithRetry(uri, headers: headers);
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      return (subreddits: const <RedditSubreddit>[], after: null);
+    }
+    final data =
+        await _decodeJsonOffMainIfLarge(res.body) as Map<String, dynamic>;
+    final listing = data['data'] as Map<String, dynamic>?;
+    final children = (listing?['children'] as List?) ?? const [];
+    final nextAfter = listing?['after'] as String?;
+    final list = children
+        .whereType<Map<String, dynamic>>()
+        .map(RedditSubreddit.fromJson)
+        .where((s) => s.name.isNotEmpty)
+        .toList();
+    return (
+      subreddits: list,
+      after: (nextAfter != null && nextAfter.isNotEmpty) ? nextAfter : null,
+    );
+  }
+
+  Future<List<RedditSubreddit>> searchSubreddits({
+    required String query,
+    required SpoofClientConfig config,
+    required RedditSession? session,
+    required Future<RedditSession?> Function() onRefreshSession,
+  }) async {
+    final page = await searchSubredditsPage(
+      query: query,
+      config: config,
+      session: session,
+      onRefreshSession: onRefreshSession,
+    );
+    return page.subreddits;
+  }
+
+  /// Fast Google-style type-ahead subreddit autocomplete powered by Reddit's
+  /// `/api/subreddit_autocomplete_v2` endpoint.
+  Future<List<RedditSubreddit>> autocompleteSubreddits({
+    required String query,
+    int limit = 10,
+    bool includeOver18 = false,
+    required SpoofClientConfig config,
+    required RedditSession? session,
+    required Future<RedditSession?> Function() onRefreshSession,
+  }) async {
+    final clean = query.trim().replaceFirst(RegExp(r'^/?r/', caseSensitive: false), '');
+    if (clean.isEmpty) return const [];
+    final isAuthenticated = session != null && session.accessToken.isNotEmpty;
+    final host =
+        isAuthenticated ? 'https://oauth.reddit.com' : 'https://www.reddit.com';
+    final headers = await _buildHeaders(
+      config: config,
+      session: session,
+      onRefreshSession: onRefreshSession,
+    );
+    final uri = Uri.parse('$host/api/subreddit_autocomplete_v2').replace(
       queryParameters: {
-        'q': query,
-        'limit': '25',
-        'include_over_18': 'false',
+        'query': clean,
+        'limit': '${limit.clamp(1, 15)}',
+        'include_over_18': includeOver18 ? 'true' : 'false',
+        'include_profiles': 'false',
+        'typeahead_active': 'true',
         'raw_json': '1',
       },
     );
-    final res =
-        await _http.get(uri, headers: headers).timeout(const Duration(seconds: 10));
+    final res = await _http
+        .get(uri, headers: headers)
+        .timeout(const Duration(seconds: 8));
     if (res.statusCode < 200 || res.statusCode >= 300) return const [];
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
-    final children = (data['data']?['children'] as List?) ?? const [];
+    final decoded = jsonDecode(res.body);
+    if (decoded is! Map<String, dynamic>) return const [];
+    final children = (decoded['data']?['children'] as List?) ?? const [];
     return children
         .whereType<Map<String, dynamic>>()
+        .where((c) => c['kind'] == null || c['kind'] == 't5')
         .map(RedditSubreddit.fromJson)
         .where((s) => s.name.isNotEmpty)
         .toList();
   }
 
-  Future<List<RedditPost>> searchPosts({
+  Future<({List<RedditPost> posts, String? after})> searchPostsPage({
     required String query,
     String? subreddit,
     String sort = 'relevance',
     String timeFilter = 'all',
+    int limit = 30,
+    String? after,
     required SpoofClientConfig config,
     required RedditSession? session,
     required Future<RedditSession?> Function() onRefreshSession,
@@ -1053,24 +1127,54 @@ class RedditApiService {
     final params = <String, String>{
       'q': query,
       'sort': sort,
-      'limit': '25',
+      'limit': '${limit.clamp(1, 100)}',
       'restrict_sr': (subreddit != null && subreddit.isNotEmpty) ? '1' : '0',
       'raw_json': '1',
+      if (after != null && after.isNotEmpty) 'after': after,
     };
     if (sort == 'relevance' || sort == 'top' || sort == 'comments') {
       params['t'] = timeFilter;
     }
     final uri = Uri.parse('$host$path').replace(queryParameters: params);
-    final res =
-        await _http.get(uri, headers: headers).timeout(const Duration(seconds: 12));
-    if (res.statusCode < 200 || res.statusCode >= 300) return const [];
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
-    final children = (data['data']?['children'] as List?) ?? const [];
-    return children
+    final res = await _getWithRetry(uri, headers: headers);
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      return (posts: const <RedditPost>[], after: null);
+    }
+    final data =
+        await _decodeJsonOffMainIfLarge(res.body) as Map<String, dynamic>;
+    final listing = data['data'] as Map<String, dynamic>?;
+    final children = (listing?['children'] as List?) ?? const [];
+    final nextAfter = listing?['after'] as String?;
+    final list = children
         .whereType<Map<String, dynamic>>()
         .where((c) => c['kind'] == 't3')
         .map(RedditPost.fromJson)
         .toList();
+    return (
+      posts: list,
+      after: (nextAfter != null && nextAfter.isNotEmpty) ? nextAfter : null,
+    );
+  }
+
+  Future<List<RedditPost>> searchPosts({
+    required String query,
+    String? subreddit,
+    String sort = 'relevance',
+    String timeFilter = 'all',
+    required SpoofClientConfig config,
+    required RedditSession? session,
+    required Future<RedditSession?> Function() onRefreshSession,
+  }) async {
+    final page = await searchPostsPage(
+      query: query,
+      subreddit: subreddit,
+      sort: sort,
+      timeFilter: timeFilter,
+      config: config,
+      session: session,
+      onRefreshSession: onRefreshSession,
+    );
+    return page.posts;
   }
 
   Future<List<RedditMessage>> fetchInbox({
@@ -1145,11 +1249,13 @@ class RedditApiService {
     return null;
   }
 
-  Future<List<RedditPost>> fetchUserPosts({
+  Future<({List<RedditPost> posts, String? after})> fetchUserPostsPage({
     required String username,
-    required String section, // submitted, saved, upvoted
+    required String section, // submitted, saved, upvoted, downvoted, hidden
     String sort = 'new',
     String timeFilter = 'all',
+    int limit = 50,
+    String? after,
     required SpoofClientConfig config,
     required RedditSession? session,
     required Future<RedditSession?> Function() onRefreshSession,
@@ -1166,30 +1272,63 @@ class RedditApiService {
       onRefreshSession: onRefreshSession,
     );
     final params = <String, String>{
-      'limit': '30',
+      'limit': '${limit.clamp(1, 100)}',
       'raw_json': '1',
       'sort': sort,
       if (sort == 'top' || sort == 'controversial') 't': timeFilter,
+      if (after != null && after.isNotEmpty) 'after': after,
     };
     final res = await _getWithRetry(
       Uri.parse('$host$path').replace(queryParameters: params),
       headers: headers,
     );
-    if (res.statusCode < 200 || res.statusCode >= 300) return const [];
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      return (posts: const <RedditPost>[], after: null);
+    }
     final data =
         await _decodeJsonOffMainIfLarge(res.body) as Map<String, dynamic>;
-    final children = (data['data']?['children'] as List?) ?? const [];
-    return children
+    final listing = data['data'] as Map<String, dynamic>?;
+    final children = (listing?['children'] as List?) ?? const [];
+    final nextAfter = listing?['after'] as String?;
+    final posts = children
         .whereType<Map<String, dynamic>>()
         .where((c) => c['kind'] == 't3')
         .map(RedditPost.fromJson)
         .toList();
+    return (
+      posts: posts,
+      after: (nextAfter != null && nextAfter.isNotEmpty) ? nextAfter : null,
+    );
   }
 
-  Future<List<RedditComment>> fetchUserComments({
+  Future<List<RedditPost>> fetchUserPosts({
+    required String username,
+    required String section, // submitted, saved, upvoted
+    String sort = 'new',
+    String timeFilter = 'all',
+    required SpoofClientConfig config,
+    required RedditSession? session,
+    required Future<RedditSession?> Function() onRefreshSession,
+  }) async {
+    final page = await fetchUserPostsPage(
+      username: username,
+      section: section,
+      sort: sort,
+      timeFilter: timeFilter,
+      config: config,
+      session: session,
+      onRefreshSession: onRefreshSession,
+    );
+    return page.posts;
+  }
+
+  Future<({List<RedditComment> comments, String? after})>
+      fetchUserCommentsPage({
     required String username,
     String sort = 'new',
     String timeFilter = 'all',
+    int limit = 50,
+    String? after,
     required SpoofClientConfig config,
     required RedditSession? session,
     required Future<RedditSession?> Function() onRefreshSession,
@@ -1206,17 +1345,49 @@ class RedditApiService {
       onRefreshSession: onRefreshSession,
     );
     final params = <String, String>{
-      'limit': '30',
+      'limit': '${limit.clamp(1, 100)}',
       'raw_json': '1',
       'sort': sort,
       if (sort == 'top' || sort == 'controversial') 't': timeFilter,
+      if (after != null && after.isNotEmpty) 'after': after,
     };
     final res = await _getWithRetry(
       Uri.parse('$host$path').replace(queryParameters: params),
       headers: headers,
     );
-    if (res.statusCode < 200 || res.statusCode >= 300) return const [];
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      return (comments: const <RedditComment>[], after: null);
+    }
     final decoded = await _decodeJsonOffMainIfLarge(res.body);
-    return RedditComment.parseTree(decoded);
+    String? nextAfter;
+    if (decoded is Map<String, dynamic>) {
+      final rawAfter = decoded['data']?['after'] as String?;
+      if (rawAfter != null && rawAfter.isNotEmpty) {
+        nextAfter = rawAfter;
+      }
+    }
+    return (
+      comments: RedditComment.parseTree(decoded),
+      after: nextAfter,
+    );
+  }
+
+  Future<List<RedditComment>> fetchUserComments({
+    required String username,
+    String sort = 'new',
+    String timeFilter = 'all',
+    required SpoofClientConfig config,
+    required RedditSession? session,
+    required Future<RedditSession?> Function() onRefreshSession,
+  }) async {
+    final page = await fetchUserCommentsPage(
+      username: username,
+      sort: sort,
+      timeFilter: timeFilter,
+      config: config,
+      session: session,
+      onRefreshSession: onRefreshSession,
+    );
+    return page.comments;
   }
 }

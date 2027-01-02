@@ -82,7 +82,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 ),
               ),
             ),
-            title: Text(session != null ? session.username : 'Account'),
+            title: Text(
+              session != null && !state.hideUsername
+                  ? session.username
+                  : 'Account',
+            ),
           ),
           body: ListView(
             padding: EdgeInsets.only(
@@ -107,12 +111,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     children: [
                       GestureDetector(
                         onTap: hasIconUrl
-                            ? () => Navigator.of(context).push(
+                            ? () => Navigator.of(context, rootNavigator: true)
+                                    .push(
                                   MaterialPageRoute(
                                     builder: (_) => MediaViewerScreen(
                                       appState: state,
                                       mediaUrl: session.iconUrl!,
-                                      title: 'u/${session.username}',
+                                      title: state.hideUsername
+                                          ? 'Account Avatar'
+                                          : 'u/${session.username}',
                                     ),
                                   ),
                                 )
@@ -145,7 +152,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           children: [
                             Text(
                               session != null
-                                  ? 'u/${session.username}'
+                                  ? (state.hideUsername
+                                      ? 'Account'
+                                      : 'u/${session.username}')
                                   : 'Browsing Anonymously',
                               style: TextStyle(
                                 fontSize: 17,
@@ -156,7 +165,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             const SizedBox(height: 3),
                             Text(
                               session != null
-                                  ? '${_formatNumber(session.totalKarma)} Karma • Spoof Client OAuth'
+                                  ? '${_formatNumber(session.totalKarma)} Karma • ${state.hideUsername ? 'Username hidden' : 'Spoof Client OAuth'}'
                                   : 'Sign in with Spoof Client to sync posts, saved & inbox',
                               style: TextStyle(
                                 fontSize: 13,
@@ -362,6 +371,9 @@ class _AccountSectionDetailScreenState
   List<RedditPost> _posts = [];
   List<RedditComment> _comments = [];
   bool _loading = false;
+  bool _loadingMore = false;
+  bool _reachedEnd = false;
+  String? _after;
   String? _error;
 
   @override
@@ -377,32 +389,41 @@ class _AccountSectionDetailScreenState
     if (session == null) return;
     setState(() {
       _loading = true;
+      _loadingMore = false;
+      _reachedEnd = false;
+      _after = null;
       _error = null;
     });
     try {
       if (widget.kind == _AccountSectionKind.comments) {
-        final list = await widget.appState.api.fetchUserComments(
+        final page = await widget.appState.api.fetchUserCommentsPage(
           username: session.username,
+          limit: 50,
           config: widget.appState.spoofConfig,
           session: session,
           onRefreshSession: widget.appState.refreshActiveSession,
         );
         if (!mounted) return;
         setState(() {
-          _comments = list;
+          _comments = page.comments;
+          _after = page.after;
+          _reachedEnd = page.after == null;
           _loading = false;
         });
       } else {
-        final list = await widget.appState.api.fetchUserPosts(
+        final page = await widget.appState.api.fetchUserPostsPage(
           username: session.username,
           section: widget.kind.name,
+          limit: 50,
           config: widget.appState.spoofConfig,
           session: session,
           onRefreshSession: widget.appState.refreshActiveSession,
         );
         if (!mounted) return;
         setState(() {
-          _posts = list;
+          _posts = page.posts;
+          _after = page.after;
+          _reachedEnd = page.after == null;
           _loading = false;
         });
       }
@@ -412,6 +433,56 @@ class _AccountSectionDetailScreenState
         _loading = false;
         _error = '$e';
       });
+    }
+  }
+
+  Future<void> _loadMore() async {
+    final session = widget.appState.activeSession;
+    if (session == null || _loadingMore || _reachedEnd || _after == null) {
+      return;
+    }
+    setState(() => _loadingMore = true);
+    try {
+      if (widget.kind == _AccountSectionKind.comments) {
+        final page = await widget.appState.api.fetchUserCommentsPage(
+          username: session.username,
+          limit: 50,
+          after: _after,
+          config: widget.appState.spoofConfig,
+          session: session,
+          onRefreshSession: widget.appState.refreshActiveSession,
+        );
+        if (!mounted) return;
+        final existing = _comments.map((c) => c.id).toSet();
+        final next = page.comments.where((c) => existing.add(c.id)).toList();
+        setState(() {
+          if (next.isNotEmpty) _comments = [..._comments, ...next];
+          _after = page.after;
+          _reachedEnd = page.after == null || page.comments.isEmpty;
+          _loadingMore = false;
+        });
+      } else {
+        final page = await widget.appState.api.fetchUserPostsPage(
+          username: session.username,
+          section: widget.kind.name,
+          limit: 50,
+          after: _after,
+          config: widget.appState.spoofConfig,
+          session: session,
+          onRefreshSession: widget.appState.refreshActiveSession,
+        );
+        if (!mounted) return;
+        final existing = _posts.map((p) => p.id).toSet();
+        final next = page.posts.where((p) => existing.add(p.id)).toList();
+        setState(() {
+          if (next.isNotEmpty) _posts = [..._posts, ...next];
+          _after = page.after;
+          _reachedEnd = page.after == null || page.posts.isEmpty;
+          _loadingMore = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loadingMore = false);
     }
   }
 
@@ -599,48 +670,75 @@ class _AccountSectionDetailScreenState
       }
       return RefreshIndicator(
         onRefresh: _load,
-        child: ListView.separated(
-          addAutomaticKeepAlives: false,
-          cacheExtent: 550,
-          itemCount: _comments.length,
-          separatorBuilder: (_, _) => const Divider(height: 1),
-          itemBuilder: (_, i) {
-            final c = _comments[i];
-            final parentLink = c.parentPostPermalink;
-            return CommentTile(
-              key: ValueKey(c.id),
-              comment: c,
-              appState: widget.appState,
-              collapsed: false,
-              hiddenChildCount: 0,
-              showContextHeader: true,
-              onToggleCollapse: () {},
-              onOpenParentPost: parentLink != null
-                  ? () => Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => PostDetailScreen(
-                            appState: widget.appState,
-                            permalink: parentLink,
-                          ),
-                        ),
-                      )
-                  : null,
-              onUpvote: () => _voteComment(i, 1),
-              onDownvote: () => _voteComment(i, -1),
-              onReply: () {
-                if (parentLink != null) {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => PostDetailScreen(
-                        appState: widget.appState,
-                        permalink: parentLink,
-                      ),
-                    ),
-                  );
-                }
-              },
-            );
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (n) {
+            if (!_loadingMore &&
+                !_reachedEnd &&
+                n.metrics.pixels >= n.metrics.maxScrollExtent - 500) {
+              _loadMore();
+            }
+            return false;
           },
+          child: ListView.separated(
+            addAutomaticKeepAlives: false,
+            cacheExtent: 550,
+            itemCount: _comments.length + (!_reachedEnd ? 1 : 0),
+            separatorBuilder: (_, _) => const Divider(height: 1),
+            itemBuilder: (_, i) {
+              if (i >= _comments.length) {
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 20),
+                  child: Center(
+                    child: _loadingMore
+                        ? const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(strokeWidth: 2.2),
+                          )
+                        : TextButton(
+                            onPressed: _loadMore,
+                            child: const Text('Load more'),
+                          ),
+                  ),
+                );
+              }
+              final c = _comments[i];
+              final parentLink = c.parentPostPermalink;
+              return CommentTile(
+                key: ValueKey(c.id),
+                comment: c,
+                appState: widget.appState,
+                collapsed: false,
+                hiddenChildCount: 0,
+                showContextHeader: true,
+                onToggleCollapse: () {},
+                onOpenParentPost: parentLink != null
+                    ? () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => PostDetailScreen(
+                              appState: widget.appState,
+                              permalink: parentLink,
+                            ),
+                          ),
+                        )
+                    : null,
+                onUpvote: () => _voteComment(i, 1),
+                onDownvote: () => _voteComment(i, -1),
+                onReply: () {
+                  if (parentLink != null) {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => PostDetailScreen(
+                          appState: widget.appState,
+                          permalink: parentLink,
+                        ),
+                      ),
+                    );
+                  }
+                },
+              );
+            },
+          ),
         ),
       );
     }
@@ -656,45 +754,72 @@ class _AccountSectionDetailScreenState
 
     return RefreshIndicator(
       onRefresh: _load,
-      child: ListView.separated(
-        addAutomaticKeepAlives: false,
-        cacheExtent: 550,
-        itemCount: _posts.length,
-        separatorBuilder: (_, _) => Divider(
-          height: 0.5,
-          thickness: 0.5,
-          color: palette.separator.withValues(alpha: 0.55),
-        ),
-        itemBuilder: (_, i) {
-          final p = _posts[i];
-          return PostCard(
-            key: ValueKey(p.id),
-            post: p,
-            appState: widget.appState,
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => PostDetailScreen(
-                  appState: widget.appState,
-                  initialPost: p,
-                  permalink: p.permalink,
-                ),
-              ),
-            ),
-            onTapSubreddit: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => FeedScreen(
-                  appState: widget.appState,
-                  initialSubreddit: p.subreddit,
-                  showBackButton: true,
-                ),
-              ),
-            ),
-            onUpvote: () => _votePost(i, 1),
-            onDownvote: () => _votePost(i, -1),
-            onSave: () => _toggleSavePost(i),
-            onHide: () => _hidePost(p),
-          );
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          if (!_loadingMore &&
+              !_reachedEnd &&
+              n.metrics.pixels >= n.metrics.maxScrollExtent - 500) {
+            _loadMore();
+          }
+          return false;
         },
+        child: ListView.separated(
+          addAutomaticKeepAlives: false,
+          cacheExtent: 550,
+          itemCount: _posts.length + (!_reachedEnd ? 1 : 0),
+          separatorBuilder: (_, _) => Divider(
+            height: 0.5,
+            thickness: 0.5,
+            color: palette.separator.withValues(alpha: 0.55),
+          ),
+          itemBuilder: (_, i) {
+            if (i >= _posts.length) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: Center(
+                  child: _loadingMore
+                      ? const SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(strokeWidth: 2.2),
+                        )
+                      : TextButton(
+                          onPressed: _loadMore,
+                          child: const Text('Load more'),
+                        ),
+                ),
+              );
+            }
+            final p = _posts[i];
+            return PostCard(
+              key: ValueKey(p.id),
+              post: p,
+              appState: widget.appState,
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => PostDetailScreen(
+                    appState: widget.appState,
+                    initialPost: p,
+                    permalink: p.permalink,
+                  ),
+                ),
+              ),
+              onTapSubreddit: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => FeedScreen(
+                    appState: widget.appState,
+                    initialSubreddit: p.subreddit,
+                    showBackButton: true,
+                  ),
+                ),
+              ),
+              onUpvote: () => _votePost(i, 1),
+              onDownvote: () => _votePost(i, -1),
+              onSave: () => _toggleSavePost(i),
+              onHide: () => _hidePost(p),
+            );
+          },
+        ),
       ),
     );
   }

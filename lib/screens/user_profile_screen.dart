@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -5,6 +7,7 @@ import 'package:share_plus/share_plus.dart';
 import '../services/custom_json_endpoint_service.dart';
 import '../models/reddit_models.dart';
 import '../services/app_state.dart';
+import '../services/media_dedupe_service.dart';
 import '../services/morphe_patch_services.dart';
 import '../services/profile_links_extractor.dart';
 import '../utils/link_router.dart';
@@ -57,6 +60,21 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   String _profileSort = 'new';
   String _profileTimeFilter = 'all';
   int _mediaGridFilter = 0; // 0 = All, 1 = Photos, 2 = Videos
+  bool _hideDuplicateMedia = false;
+
+  // Pagination cursors for Posts / Media / Comments
+  String? _postsAfter;
+  bool _postsLoadingMore = false;
+  bool _postsReachedEnd = false;
+  String? _commentsAfter;
+  bool _commentsLoadingMore = false;
+  bool _commentsReachedEnd = false;
+
+  // Perceptual dHash visual duplicate cache (populated lazily when Hide Dupes is active)
+  final Map<String, int> _mediaVisualHashes = {};
+  final Set<String> _hashingPostIds = {};
+  bool _visualHashScanning = false;
+  int _visualHashEpoch = 0;
 
   // Native Reveddit-style Removal & Hidden Scanner state
   List<RedditPost> _flaggedPosts = [];
@@ -100,7 +118,12 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       vsync: this,
     );
     _tabController.addListener(() {
-      if (_tabController.index == UserProfileScreen.kTabRemoved &&
+      if (_tabController.index == UserProfileScreen.kTabMedia &&
+          !_loading &&
+          !_postsReachedEnd &&
+          _posts.where((p) => p.hasMedia).length < 15) {
+        _loadMorePosts(forMediaGrid: true);
+      } else if (_tabController.index == UserProfileScreen.kTabRemoved &&
           !_loadedRemovalsOnce &&
           !_loadingRemovals) {
         _runNativeRemovalScan();
@@ -133,49 +156,235 @@ class _UserProfileScreenState extends State<UserProfileScreen>
 
   @override
   void dispose() {
+    _visualHashEpoch++;
     _tabController.dispose();
     _customLookupCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _load() async {
-    setState(() => _loading = true);
+    _visualHashEpoch++;
+    setState(() {
+      _loading = true;
+      _postsAfter = null;
+      _postsLoadingMore = false;
+      _postsReachedEnd = false;
+      _commentsAfter = null;
+      _commentsLoadingMore = false;
+      _commentsReachedEnd = false;
+      _mediaVisualHashes.clear();
+      _hashingPostIds.clear();
+      _visualHashScanning = false;
+    });
     try {
-      final results = await Future.wait([
-        widget.appState.api.fetchUserAbout(
-          username: widget.username,
-          config: widget.appState.spoofConfig,
-          session: widget.appState.activeSession,
-          onRefreshSession: widget.appState.refreshActiveSession,
-        ),
-        widget.appState.api.fetchUserPosts(
+      final aboutFuture = widget.appState.api.fetchUserAbout(
+        username: widget.username,
+        config: widget.appState.spoofConfig,
+        session: widget.appState.activeSession,
+        onRefreshSession: widget.appState.refreshActiveSession,
+      );
+      final postsFuture = widget.appState.api.fetchUserPostsPage(
+        username: widget.username,
+        section: 'submitted',
+        sort: _profileSort,
+        timeFilter: _profileTimeFilter,
+        limit: 50,
+        config: widget.appState.spoofConfig,
+        session: widget.appState.activeSession,
+        onRefreshSession: widget.appState.refreshActiveSession,
+      );
+      final commentsFuture = widget.appState.api.fetchUserCommentsPage(
+        username: widget.username,
+        sort: _profileSort,
+        timeFilter: _profileTimeFilter,
+        limit: 50,
+        config: widget.appState.spoofConfig,
+        session: widget.appState.activeSession,
+        onRefreshSession: widget.appState.refreshActiveSession,
+      );
+      final about = await aboutFuture;
+      final postsPage = await postsFuture;
+      final commentsPage = await commentsFuture;
+      if (!mounted) return;
+      setState(() {
+        _about = about;
+        _posts = postsPage.posts;
+        _postsAfter = postsPage.after;
+        _postsReachedEnd = postsPage.after == null;
+        _comments = commentsPage.comments;
+        _commentsAfter = commentsPage.after;
+        _commentsReachedEnd = commentsPage.after == null;
+        _loading = false;
+      });
+      if (_hideDuplicateMedia) {
+        unawaited(_scheduleVisualDuplicateScan());
+      }
+      if (_tabController.index == UserProfileScreen.kTabMedia &&
+          !_postsReachedEnd &&
+          _posts.where((p) => p.hasMedia).length < 15) {
+        unawaited(_loadMorePosts(forMediaGrid: true));
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _loadMorePosts({bool forMediaGrid = false}) async {
+    if (_postsLoadingMore || _postsReachedEnd || _postsAfter == null) return;
+    setState(() => _postsLoadingMore = true);
+    try {
+      final maxPages = forMediaGrid ? 3 : 1;
+      var pagesFetched = 0;
+      var addedMedia = 0;
+      var cursor = _postsAfter;
+      final existingIds = _posts.map((p) => p.id).toSet();
+      final appended = <RedditPost>[];
+
+      while (pagesFetched < maxPages && cursor != null && cursor.isNotEmpty) {
+        final page = await widget.appState.api.fetchUserPostsPage(
           username: widget.username,
           section: 'submitted',
           sort: _profileSort,
           timeFilter: _profileTimeFilter,
+          limit: 50,
+          after: cursor,
           config: widget.appState.spoofConfig,
           session: widget.appState.activeSession,
           onRefreshSession: widget.appState.refreshActiveSession,
-        ),
-        widget.appState.api.fetchUserComments(
-          username: widget.username,
-          sort: _profileSort,
-          timeFilter: _profileTimeFilter,
-          config: widget.appState.spoofConfig,
-          session: widget.appState.activeSession,
-          onRefreshSession: widget.appState.refreshActiveSession,
-        ),
-      ]);
+        );
+        pagesFetched++;
+        for (final p in page.posts) {
+          if (existingIds.add(p.id)) {
+            appended.add(p);
+            if (p.hasMedia) addedMedia++;
+          }
+        }
+        cursor = page.after;
+        if (page.posts.isEmpty || cursor == null || cursor.isEmpty) {
+          cursor = null;
+          break;
+        }
+        if (!forMediaGrid || addedMedia >= 6) {
+          break;
+        }
+      }
+
       if (!mounted) return;
       setState(() {
-        _about = results[0] as Map<String, dynamic>?;
-        _posts = results[1] as List<RedditPost>;
-        _comments = results[2] as List<RedditComment>;
-        _loading = false;
+        if (appended.isNotEmpty) {
+          _posts = [..._posts, ...appended];
+        }
+        _postsAfter = cursor;
+        _postsReachedEnd = cursor == null;
+        _postsLoadingMore = false;
+      });
+      if (_hideDuplicateMedia && addedMedia > 0) {
+        unawaited(_scheduleVisualDuplicateScan());
+      }
+    } catch (_) {
+      if (mounted) setState(() => _postsLoadingMore = false);
+    }
+  }
+
+  Future<void> _loadMoreComments() async {
+    if (_commentsLoadingMore || _commentsReachedEnd || _commentsAfter == null) {
+      return;
+    }
+    setState(() => _commentsLoadingMore = true);
+    try {
+      final page = await widget.appState.api.fetchUserCommentsPage(
+        username: widget.username,
+        sort: _profileSort,
+        timeFilter: _profileTimeFilter,
+        limit: 50,
+        after: _commentsAfter,
+        config: widget.appState.spoofConfig,
+        session: widget.appState.activeSession,
+        onRefreshSession: widget.appState.refreshActiveSession,
+      );
+      if (!mounted) return;
+      final existingIds = _comments.map((c) => c.id).toSet();
+      final appended =
+          page.comments.where((c) => existingIds.add(c.id)).toList();
+      setState(() {
+        if (appended.isNotEmpty) {
+          _comments = [..._comments, ...appended];
+        }
+        _commentsAfter = page.after;
+        _commentsReachedEnd = page.after == null || page.comments.isEmpty;
+        _commentsLoadingMore = false;
       });
     } catch (_) {
-      if (mounted) setState(() => _loading = false);
+      if (mounted) setState(() => _commentsLoadingMore = false);
     }
+  }
+
+  /// Lazily computes 64-bit perceptual dHashes on grid thumbnails (checking
+  /// local disk cache first) so visually identical re-uploads under different
+  /// `i.redd.it` URLs and titles are collapsed when "Hide Dupes" is enabled.
+  Future<void> _scheduleVisualDuplicateScan() async {
+    if (!_hideDuplicateMedia || !mounted) return;
+    final epoch = _visualHashEpoch;
+
+    final queue = <RedditPost>[];
+    final seenIds = <String>{};
+    for (final p in [..._posts, ..._flaggedPosts]) {
+      if (!p.hasMedia || !seenIds.add(p.id)) continue;
+      if (_mediaVisualHashes.containsKey(p.id) ||
+          _hashingPostIds.contains(p.id)) {
+        continue;
+      }
+      final url = MediaDedupeService.cachedHashUrlKey(p);
+      if (url == null) continue;
+      // Fast-path: instant memory cache hit from previous scroll/session
+      final memHash = MediaDedupeService.getCachedHash(url);
+      if (memHash != null) {
+        _mediaVisualHashes[p.id] = memHash;
+        continue;
+      }
+      queue.add(p);
+      _hashingPostIds.add(p.id);
+    }
+
+    if (queue.isEmpty) {
+      if (mounted && _visualHashScanning) {
+        setState(() => _visualHashScanning = false);
+      }
+      return;
+    }
+
+    if (mounted) setState(() => _visualHashScanning = true);
+
+    var cursor = 0;
+    var newlyHashed = 0;
+
+    Future<void> worker() async {
+      while (mounted && _hideDuplicateMedia && epoch == _visualHashEpoch) {
+        final idx = cursor++;
+        if (idx >= queue.length) break;
+        final post = queue[idx];
+        final url = MediaDedupeService.cachedHashUrlKey(post);
+        if (url != null) {
+          final hash = await MediaDedupeService.computeDHashForUrl(
+            url,
+            client: widget.appState.httpClient,
+          );
+          if (!mounted || epoch != _visualHashEpoch) return;
+          if (hash != null) {
+            _mediaVisualHashes[post.id] = hash;
+            newlyHashed++;
+            if (newlyHashed % 6 == 0 && mounted && _hideDuplicateMedia) {
+              setState(() {});
+            }
+          }
+        }
+        _hashingPostIds.remove(post.id);
+      }
+    }
+
+    await Future.wait(List.generate(4, (_) => worker()));
+    if (!mounted || epoch != _visualHashEpoch) return;
+    setState(() => _visualHashScanning = false);
   }
 
   /// Runs Athena's native Reveddit-style removal check + Arctic Shift / PullPush
@@ -878,12 +1087,18 @@ Widget _buildCustomJsonSection(dynamic palette) {
                 labelColor: palette.accent,
                 unselectedLabelColor: palette.mutedText,
                 tabs: [
-                  Tab(text: 'Posts (${_posts.length})'),
                   Tab(
                     text:
-                        'Media (${_posts.where((p) => p.hasMedia).length})',
+                        'Posts (${_posts.length}${!_postsReachedEnd && _posts.isNotEmpty ? '+' : ''})',
                   ),
-                  Tab(text: 'Comments (${_comments.length})'),
+                  Tab(
+                    text:
+                        'Media (${_posts.where((p) => p.hasMedia).length}${!_postsReachedEnd && _posts.isNotEmpty ? '+' : ''})',
+                  ),
+                  Tab(
+                    text:
+                        'Comments (${_comments.length}${!_commentsReachedEnd && _comments.isNotEmpty ? '+' : ''})',
+                  ),
                   const Tab(text: 'Links'),
                   const Tab(text: 'Removed & Hidden'),
                   const Tab(text: 'Wayback'),
@@ -966,67 +1181,95 @@ Widget _buildCustomJsonSection(dynamic palette) {
     }
     return RefreshIndicator(
       onRefresh: _load,
-      child: ListView.separated(
-        cacheExtent: 550,
-        addAutomaticKeepAlives: false,
-        itemCount: _posts.length,
-        separatorBuilder: (_, _) => Divider(
-          height: 0.7,
-          thickness: 0.7,
-          color: palette.separator.withValues(alpha: 0.55),
-        ),
-        itemBuilder: (_, i) {
-          final p = _posts[i];
-          return PostCard(
-            key: ValueKey(p.id),
-            post: p,
-            appState: widget.appState,
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => PostDetailScreen(
-                  appState: widget.appState,
-                  initialPost: p,
-                  permalink: p.permalink,
-                ),
-              ),
-            ),
-            onTapSubreddit: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => FeedScreen(
-                  appState: widget.appState,
-                  initialSubreddit: p.subreddit,
-                  showBackButton: true,
-                ),
-              ),
-            ),
-            onUpvote: () => _voteProfilePost(
-              _posts,
-              i,
-              1,
-              (next) => _posts = next,
-            ),
-            onDownvote: () => _voteProfilePost(
-              _posts,
-              i,
-              -1,
-              (next) => _posts = next,
-            ),
-            onSave: () => _toggleSaveProfilePost(
-              _posts,
-              i,
-              (next) => _posts = next,
-            ),
-            onHide: () => _hideProfilePost(
-              p,
-              () => _posts = _posts.where((x) => x.id != p.id).toList(),
-            ),
-          );
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          if (!_postsLoadingMore &&
+              !_postsReachedEnd &&
+              n.metrics.pixels >= n.metrics.maxScrollExtent - 500) {
+            _loadMorePosts();
+          }
+          return false;
         },
+        child: ListView.separated(
+          cacheExtent: 550,
+          addAutomaticKeepAlives: false,
+          itemCount: _posts.length + (!_postsReachedEnd ? 1 : 0),
+          separatorBuilder: (_, _) => Divider(
+            height: 0.7,
+            thickness: 0.7,
+            color: palette.separator.withValues(alpha: 0.55),
+          ),
+          itemBuilder: (_, i) {
+            if (i >= _posts.length) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: Center(
+                  child: _postsLoadingMore
+                      ? const SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(strokeWidth: 2.2),
+                        )
+                      : TextButton(
+                          onPressed: () => _loadMorePosts(),
+                          child: const Text('Load more posts'),
+                        ),
+                ),
+              );
+            }
+            final p = _posts[i];
+            return PostCard(
+              key: ValueKey(p.id),
+              post: p,
+              appState: widget.appState,
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => PostDetailScreen(
+                    appState: widget.appState,
+                    initialPost: p,
+                    permalink: p.permalink,
+                  ),
+                ),
+              ),
+              onTapSubreddit: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => FeedScreen(
+                    appState: widget.appState,
+                    initialSubreddit: p.subreddit,
+                    showBackButton: true,
+                  ),
+                ),
+              ),
+              onUpvote: () => _voteProfilePost(
+                _posts,
+                i,
+                1,
+                (next) => _posts = next,
+              ),
+              onDownvote: () => _voteProfilePost(
+                _posts,
+                i,
+                -1,
+                (next) => _posts = next,
+              ),
+              onSave: () => _toggleSaveProfilePost(
+                _posts,
+                i,
+                (next) => _posts = next,
+              ),
+              onHide: () => _hideProfilePost(
+                p,
+                () => _posts = _posts.where((x) => x.id != p.id).toList(),
+              ),
+            );
+          },
+        ),
       ),
     );
   }
 
-  /// Visual 3-column Reddit Media Grid (Photos, Galleries & Videos) for this profile.
+  /// Visual 3-column Reddit Media Grid (Photos, Galleries & Videos) for this profile,
+  /// with infinite scroll pagination and a Media Filter option to hide duplicate images.
   Widget _buildMediaGridTab(dynamic palette) {
     if (_loading) return AthenaFeedSkeleton(palette: palette, count: 4);
 
@@ -1039,7 +1282,7 @@ Widget _buildCustomJsonSection(dynamic palette) {
       }
     }
 
-    final filtered = allMedia.where((p) {
+    final typeFiltered = allMedia.where((p) {
       if (_mediaGridFilter == 1) {
         return !p.isVideo && !p.isRedgifs;
       }
@@ -1048,6 +1291,19 @@ Widget _buildCustomJsonSection(dynamic palette) {
       }
       return true;
     }).toList();
+
+    var duplicateCount = 0;
+    final List<RedditPost> filtered;
+    if (_hideDuplicateMedia) {
+      final deduped = MediaDedupeService.filterUniqueMedia(
+        typeFiltered,
+        visualHashes: _mediaVisualHashes,
+      );
+      filtered = deduped.unique;
+      duplicateCount = deduped.duplicateCount;
+    } else {
+      filtered = typeFiltered;
+    }
 
     if (allMedia.isEmpty) {
       return Center(
@@ -1060,10 +1316,32 @@ Widget _buildCustomJsonSection(dynamic palette) {
                   size: 42, color: palette.mutedText),
               const SizedBox(height: 10),
               Text(
-                'No Reddit photos or videos found on u/${widget.username}\'s profile.',
+                _postsReachedEnd
+                    ? 'No Reddit photos or videos found on u/${widget.username}\'s profile.'
+                    : 'No media in the first ${_posts.length} posts yet.',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: palette.mutedText),
               ),
+              if (!_postsReachedEnd) ...[
+                const SizedBox(height: 12),
+                FilledButton.icon(
+                  onPressed: _postsLoadingMore
+                      ? null
+                      : () => _loadMorePosts(forMediaGrid: true),
+                  icon: _postsLoadingMore
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.expand_more_rounded, size: 18),
+                  label: Text(
+                    _postsLoadingMore
+                        ? 'Loading older posts...'
+                        : 'Load older posts',
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -1072,160 +1350,275 @@ Widget _buildCustomJsonSection(dynamic palette) {
 
     return RefreshIndicator(
       onRefresh: _load,
-      child: CustomScrollView(
-        cacheExtent: 500,
-        slivers: [
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-              child: Row(
-                children: [
-                  for (final item in const [
-                    (0, 'All'),
-                    (1, 'Photos'),
-                    (2, 'Videos'),
-                  ])
-                    Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: Text(item.$2),
-                        selected: _mediaGridFilter == item.$1,
-                        onSelected: (_) =>
-                            setState(() => _mediaGridFilter = item.$1),
-                      ),
-                    ),
-                  const Spacer(),
-                  Text(
-                    '${filtered.length} items',
-                    style: TextStyle(
-                      color: palette.mutedText,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          if (filtered.isEmpty)
-            SliverFillRemaining(
-              hasScrollBody: false,
-              child: Center(
-                child: Text(
-                  'No matching media for this filter.',
-                  style: TextStyle(color: palette.mutedText),
-                ),
-              ),
-            )
-          else
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(4, 0, 4, 36),
-              sliver: SliverGrid.builder(
-                itemCount: filtered.length,
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 3,
-                  mainAxisSpacing: 3,
-                  crossAxisSpacing: 3,
-                ),
-                itemBuilder: (_, i) {
-                  final p = filtered[i];
-                  final candidates = p.previewImageCandidates();
-                  return GestureDetector(
-                    onTap: () {
-                      final isVid = p.isVideo ||
-                          p.isRedgifs ||
-                          (p.isGiphy &&
-                              widget.appState.morphe.fastGiphyMp4Loading);
-                      Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => MediaViewerScreen(
-                            appState: widget.appState,
-                            mediaUrl: isVid
-                                ? (p.videoUrl ?? p.url)
-                                : (p.isGallery && p.galleryItems.isNotEmpty
-                                    ? (p.isRestoredFromArchive
-                                        ? (p.galleryItems.first.canonicalUrl ??
-                                            p.galleryItems.first.url)
-                                        : p.galleryItems.first.url)
-                                    : (p.isDirectImage
-                                        ? p.url
-                                        : (p.previewImageUrl ?? p.url))),
-                            isVideo: isVid,
-                            galleryItems: p.galleryItems,
-                            title: p.title,
-                            preferArchivedRecovery: p.isRestoredFromArchive ||
-                                p.archiveStatusLabel != null,
-                          ),
-                        ),
-                      );
-                    },
-                    onLongPress: () => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => PostDetailScreen(
-                          appState: widget.appState,
-                          initialPost: p,
-                          permalink: p.permalink,
-                        ),
-                      ),
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(4),
-                      child: Stack(
-                        fit: StackFit.expand,
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          if (!_postsLoadingMore &&
+              !_postsReachedEnd &&
+              n.metrics.pixels >= n.metrics.maxScrollExtent - 500) {
+            _loadMorePosts(forMediaGrid: true);
+          }
+          return false;
+        },
+        child: CustomScrollView(
+          cacheExtent: 500,
+          slivers: [
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
                         children: [
-                          AthenaResilientImage(
-                            appState: widget.appState,
-                            candidateUrls: candidates,
-                            enableWaybackFallback: p.isRestoredFromArchive ||
-                                p.archiveStatusLabel != null ||
-                                p.isDirectImage,
-                            memCacheWidth: 360,
-                            fit: BoxFit.cover,
-                          ),
-                          if (p.isVideo || p.isRedgifs || p.isGiphy)
-                            const Positioned(
-                              right: 6,
-                              top: 6,
-                              child: Icon(
-                                Icons.play_circle_fill_rounded,
-                                color: Colors.white,
-                                size: 20,
-                                shadows: [
-                                  Shadow(color: Colors.black87, blurRadius: 4),
-                                ],
-                              ),
-                            )
-                          else if (p.isGallery && p.galleryItems.length > 1)
-                            Positioned(
-                              right: 5,
-                              top: 5,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 5,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: Colors.black.withValues(alpha: 0.7),
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
-                                child: Text(
-                                  '${p.galleryItems.length}',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
+                          for (final item in const [
+                            (0, 'All'),
+                            (1, 'Photos'),
+                            (2, 'Videos'),
+                          ])
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: ChoiceChip(
+                                label: Text(item.$2),
+                                selected: _mediaGridFilter == item.$1,
+                                onSelected: (_) =>
+                                    setState(() => _mediaGridFilter = item.$1),
                               ),
                             ),
+                          FilterChip(
+                            avatar: _visualHashScanning && _hideDuplicateMedia
+                                ? SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: palette.accent,
+                                    ),
+                                  )
+                                : Icon(
+                                    _hideDuplicateMedia
+                                        ? Icons.filter_alt_rounded
+                                        : Icons.filter_alt_outlined,
+                                    size: 16,
+                                    color: _hideDuplicateMedia
+                                        ? palette.accent
+                                        : palette.mutedText,
+                                  ),
+                            label: Text(
+                              _hideDuplicateMedia && duplicateCount > 0
+                                  ? 'Hide Dupes (-$duplicateCount)'
+                                  : 'Hide Dupes',
+                            ),
+                            selected: _hideDuplicateMedia,
+                            showCheckmark: false,
+                            onSelected: (next) {
+                              setState(() => _hideDuplicateMedia = next);
+                              if (next) {
+                                unawaited(_scheduleVisualDuplicateScan());
+                              }
+                            },
+                          ),
                         ],
                       ),
                     ),
-                  );
-                },
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Text(
+                          '${filtered.length}${_postsReachedEnd ? '' : '+'} items',
+                          style: TextStyle(
+                            color: palette.mutedText,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (_hideDuplicateMedia && duplicateCount > 0) ...[
+                          Text(
+                            ' • $duplicateCount duplicate${duplicateCount == 1 ? '' : 's'} hidden',
+                            style: TextStyle(
+                              color: palette.accent,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ] else if (_hideDuplicateMedia &&
+                            _visualHashScanning) ...[
+                          Text(
+                            ' • Comparing images…',
+                            style: TextStyle(
+                              color: palette.mutedText,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                        const Spacer(),
+                        if (!_postsReachedEnd)
+                          InkWell(
+                            borderRadius: BorderRadius.circular(8),
+                            onTap: _postsLoadingMore
+                                ? null
+                                : () => _loadMorePosts(forMediaGrid: true),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              child: Text(
+                                _postsLoadingMore ? 'Loading…' : 'Load more',
+                                style: TextStyle(
+                                  color: palette.accent,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
-        ],
+            if (filtered.isEmpty)
+              SliverFillRemaining(
+                hasScrollBody: false,
+                child: Center(
+                  child: Text(
+                    'No matching media for this filter.',
+                    style: TextStyle(color: palette.mutedText),
+                  ),
+                ),
+              )
+            else
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(4, 0, 4, 16),
+                sliver: SliverGrid.builder(
+                  itemCount: filtered.length,
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 3,
+                    crossAxisSpacing: 3,
+                  ),
+                  itemBuilder: (_, i) {
+                    final p = filtered[i];
+                    final candidates = p.previewImageCandidates();
+                    return GestureDetector(
+                      onTap: () {
+                        final isVid = p.isVideo ||
+                            p.isRedgifs ||
+                            (p.isGiphy &&
+                                widget.appState.morphe.fastGiphyMp4Loading);
+                        Navigator.of(context, rootNavigator: true).push(
+                          MaterialPageRoute(
+                            builder: (_) => MediaViewerScreen(
+                              appState: widget.appState,
+                              mediaUrl: isVid
+                                  ? (p.videoUrl ?? p.url)
+                                  : (p.isGallery && p.galleryItems.isNotEmpty
+                                      ? (p.isRestoredFromArchive
+                                          ? (p.galleryItems.first.canonicalUrl ??
+                                              p.galleryItems.first.url)
+                                          : p.galleryItems.first.url)
+                                      : (p.isDirectImage
+                                          ? p.url
+                                          : (p.previewImageUrl ?? p.url))),
+                              isVideo: isVid,
+                              galleryItems: p.galleryItems,
+                              title: p.title,
+                              preferArchivedRecovery: p.isRestoredFromArchive ||
+                                  p.archiveStatusLabel != null,
+                            ),
+                          ),
+                        );
+                      },
+                      onLongPress: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => PostDetailScreen(
+                            appState: widget.appState,
+                            initialPost: p,
+                            permalink: p.permalink,
+                          ),
+                        ),
+                      ),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(4),
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            AthenaResilientImage(
+                              appState: widget.appState,
+                              candidateUrls: candidates,
+                              enableWaybackFallback: p.isRestoredFromArchive ||
+                                  p.archiveStatusLabel != null ||
+                                  p.isDirectImage,
+                              memCacheWidth: 360,
+                              fit: BoxFit.cover,
+                            ),
+                            if (p.isVideo || p.isRedgifs || p.isGiphy)
+                              const Positioned(
+                                right: 6,
+                                top: 6,
+                                child: Icon(
+                                  Icons.play_circle_fill_rounded,
+                                  color: Colors.white,
+                                  size: 20,
+                                  shadows: [
+                                    Shadow(color: Colors.black87, blurRadius: 4),
+                                  ],
+                                ),
+                              )
+                            else if (p.isGallery && p.galleryItems.length > 1)
+                              Positioned(
+                                right: 5,
+                                top: 5,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 5,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.7),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    '${p.galleryItems.length}',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            if (!_postsReachedEnd)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 36),
+                  child: Center(
+                    child: _postsLoadingMore
+                        ? const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(strokeWidth: 2.2),
+                          )
+                        : OutlinedButton.icon(
+                            onPressed: () => _loadMorePosts(forMediaGrid: true),
+                            icon: const Icon(Icons.expand_more_rounded, size: 18),
+                            label: const Text('Load more media'),
+                          ),
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -1603,26 +1996,58 @@ Widget _buildCustomJsonSection(dynamic palette) {
         ),
       );
     }
-    return ListView.separated(
-      itemCount: _comments.length,
-      separatorBuilder: (_, _) => const Divider(height: 1),
-      itemBuilder: (_, i) {
-        final comment = _comments[i];
-        return CommentTile(
-          comment: comment,
-          appState: widget.appState,
-          collapsed: false,
-          hiddenChildCount: 0,
-          showContextHeader: true,
-          onOpenParentPost: comment.parentPostPermalink != null
-              ? () => _openCommentParentPost(comment)
-              : null,
-          onToggleCollapse: () {},
-          onUpvote: () {},
-          onDownvote: () {},
-          onReply: () {},
-        );
-      },
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          if (!_commentsLoadingMore &&
+              !_commentsReachedEnd &&
+              n.metrics.pixels >= n.metrics.maxScrollExtent - 500) {
+            _loadMoreComments();
+          }
+          return false;
+        },
+        child: ListView.separated(
+          cacheExtent: 550,
+          addAutomaticKeepAlives: false,
+          itemCount: _comments.length + (!_commentsReachedEnd ? 1 : 0),
+          separatorBuilder: (_, _) => const Divider(height: 1),
+          itemBuilder: (_, i) {
+            if (i >= _comments.length) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: Center(
+                  child: _commentsLoadingMore
+                      ? const SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(strokeWidth: 2.2),
+                        )
+                      : TextButton(
+                          onPressed: _loadMoreComments,
+                          child: const Text('Load more comments'),
+                        ),
+                ),
+              );
+            }
+            final comment = _comments[i];
+            return CommentTile(
+              comment: comment,
+              appState: widget.appState,
+              collapsed: false,
+              hiddenChildCount: 0,
+              showContextHeader: true,
+              onOpenParentPost: comment.parentPostPermalink != null
+                  ? () => _openCommentParentPost(comment)
+                  : null,
+              onToggleCollapse: () {},
+              onUpvote: () {},
+              onDownvote: () {},
+              onReply: () {},
+            );
+          },
+        ),
+      ),
     );
   }
 

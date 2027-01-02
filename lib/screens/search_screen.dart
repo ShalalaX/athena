@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
 import '../models/reddit_models.dart';
 import '../services/app_state.dart';
+import '../services/subreddit_search_ranker.dart';
 import '../widgets/ios_grouped_section.dart';
 import '../widgets/post_card.dart';
 import '../widgets/sort_sheet.dart';
@@ -11,10 +14,11 @@ import 'media_viewer_screen.dart';
 import 'post_detail_screen.dart';
 import 'user_profile_screen.dart';
 
-/// Search screen implementing Morphe's:
-/// - `Boost search default discovery` (opens right away on active subreddits)
-/// - `Open keyboard when entering Search` (opt-in autofocus)
-/// - `Add Boost Search bottom navigation` (lives inside unified 5-tab shell)
+/// Search screen implementing:
+/// - Infinite pagination for both **Posts** and **Subreddits** (no 25-item cap!)
+/// - Google-style live debounced subreddit autocomplete with fuzzy closest-match
+///   ("Best Match" / "Did you mean r/...?") suggestions
+/// - Morphe's `Boost search default discovery` & `Open keyboard when entering Search`
 class SearchScreen extends StatefulWidget {
   final AppState appState;
 
@@ -37,6 +41,25 @@ class _SearchScreenState extends State<SearchScreen> {
   int _resultMode = 0; // 0 = Posts, 1 = Subreddits
   String _searchSort = 'relevance';
   String _searchTimeFilter = 'all';
+  String _activeQuery = '';
+
+  // Infinite pagination state for Posts and Subreddits
+  String? _postsAfter;
+  bool _postsLoadingMore = false;
+  bool _postsReachedEnd = false;
+  String? _subsAfter;
+  bool _subsLoadingMore = false;
+  bool _subsReachedEnd = false;
+  RedditSubreddit? _bestSubResult;
+  bool _bestSubIsTypoCorrection = false;
+
+  // Live Google-style type-ahead autocomplete state
+  Timer? _suggestDebounce;
+  int _suggestEpoch = 0;
+  bool _loadingSuggestions = false;
+  List<RedditSubreddit> _liveSuggestions = [];
+  RedditSubreddit? _liveBestMatch;
+  bool _liveIsTypoCorrection = false;
 
   @override
   void initState() {
@@ -53,9 +76,121 @@ class _SearchScreenState extends State<SearchScreen> {
 
   @override
   void dispose() {
+    _suggestDebounce?.cancel();
     _queryCtrl.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  String _formatMembers(int n) {
+    if (n <= 0) return '';
+    if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1)}M members';
+    if (n >= 1000) return '${(n / 1000).toStringAsFixed(1)}k members';
+    return '$n members';
+  }
+
+  List<RedditSubreddit> _localSubCandidates() {
+    final out = <RedditSubreddit>[..._activeSubreddits];
+    final seen = out.map((s) => s.name.toLowerCase()).toSet();
+    for (final name in [
+      ...widget.appState.favoriteSubreddits,
+      ...widget.appState.recentSubreddits,
+    ]) {
+      final clean = name.trim();
+      if (clean.isNotEmpty && seen.add(clean.toLowerCase())) {
+        out.add(
+          RedditSubreddit(
+            name: clean,
+            title: clean,
+            description: '',
+            subscribers: 0,
+            over18: false,
+          ),
+        );
+      }
+    }
+    return out;
+  }
+
+  void _onQueryChanged(String value) {
+    _suggestDebounce?.cancel();
+    final trimmed = value.trim();
+
+    if (trimmed.isEmpty) {
+      _suggestEpoch++;
+      setState(() {
+        _hasSearched = false;
+        _liveSuggestions = [];
+        _liveBestMatch = null;
+        _liveIsTypoCorrection = false;
+        _loadingSuggestions = false;
+      });
+      return;
+    }
+
+    // Switching back to typing mode shows live Google-style suggestions
+    final cleanForSub = SubredditSearchRanker.normalizeQuery(trimmed);
+    final localRanked = SubredditSearchRanker.rank(
+      query: cleanForSub,
+      candidates: _localSubCandidates(),
+      favorites: widget.appState.favoriteSubreddits,
+      recents: widget.appState.recentSubreddits,
+    );
+
+    setState(() {
+      _hasSearched = false;
+      _liveSuggestions = localRanked.ranked.take(8).toList();
+      _liveBestMatch = localRanked.bestMatch;
+      _liveIsTypoCorrection = localRanked.isTypoCorrection;
+      _loadingSuggestions = cleanForSub.length >= 2;
+    });
+
+    if (cleanForSub.length < 2 || trimmed.toLowerCase().startsWith('u/')) {
+      return;
+    }
+
+    final epoch = ++_suggestEpoch;
+    _suggestDebounce = Timer(const Duration(milliseconds: 240), () async {
+      try {
+        var remote = await widget.appState.api.autocompleteSubreddits(
+          query: cleanForSub,
+          limit: 10,
+          config: widget.appState.spoofConfig,
+          session: widget.appState.activeSession,
+          onRefreshSession: widget.appState.refreshActiveSession,
+        );
+        // Fallback to subreddit search for typo/fuzzy queries where prefix
+        // autocomplete returns few/zero matches (e.g. "androdapps" -> "androidapps")
+        if (remote.length < 3) {
+          final fallbackPage = await widget.appState.api.searchSubredditsPage(
+            query: cleanForSub,
+            limit: 10,
+            config: widget.appState.spoofConfig,
+            session: widget.appState.activeSession,
+            onRefreshSession: widget.appState.refreshActiveSession,
+          );
+          remote = [...remote, ...fallbackPage.subreddits];
+        }
+        if (!mounted || epoch != _suggestEpoch) return;
+
+        final merged = SubredditSearchRanker.rank(
+          query: cleanForSub,
+          candidates: [...remote, ..._localSubCandidates()],
+          favorites: widget.appState.favoriteSubreddits,
+          recents: widget.appState.recentSubreddits,
+        );
+        setState(() {
+          _liveSuggestions = merged.ranked.take(12).toList();
+          _liveBestMatch = merged.bestMatch;
+          _liveIsTypoCorrection = merged.isTypoCorrection;
+          _loadingSuggestions = false;
+        });
+      } catch (_) {
+        if (mounted && epoch == _suggestEpoch) {
+          setState(() => _loadingSuggestions = false);
+        }
+      }
+    });
   }
 
   Future<void> _loadActiveSubreddits() async {
@@ -78,12 +213,23 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Future<void> _runSearch(String raw) async {
+    _suggestDebounce?.cancel();
+    _suggestEpoch++;
     final q = raw.trim();
     if (q.isEmpty) {
       setState(() {
         _hasSearched = false;
+        _activeQuery = '';
         _postResults = [];
         _subResults = [];
+        _postsAfter = null;
+        _postsReachedEnd = false;
+        _subsAfter = null;
+        _subsReachedEnd = false;
+        _bestSubResult = null;
+        _bestSubIsTypoCorrection = false;
+        _liveSuggestions = [];
+        _liveBestMatch = null;
       });
       return;
     }
@@ -119,36 +265,139 @@ class _SearchScreenState extends State<SearchScreen> {
       }
     }
 
+    _focusNode.unfocus();
     setState(() {
       _searching = true;
       _hasSearched = true;
+      _activeQuery = q;
+      _postsAfter = null;
+      _postsLoadingMore = false;
+      _postsReachedEnd = false;
+      _subsAfter = null;
+      _subsLoadingMore = false;
+      _subsReachedEnd = false;
+      _bestSubResult = null;
+      _bestSubIsTypoCorrection = false;
     });
 
     try {
-      final results = await Future.wait([
-        widget.appState.api.searchPosts(
-          query: q,
-          sort: _searchSort,
-          timeFilter: _searchTimeFilter,
-          config: widget.appState.spoofConfig,
-          session: widget.appState.activeSession,
-          onRefreshSession: widget.appState.refreshActiveSession,
-        ),
-        widget.appState.api.searchSubreddits(
-          query: q,
-          config: widget.appState.spoofConfig,
-          session: widget.appState.activeSession,
-          onRefreshSession: widget.appState.refreshActiveSession,
-        ),
-      ]);
-      if (!mounted) return;
+      final postsFuture = widget.appState.api.searchPostsPage(
+        query: q,
+        sort: _searchSort,
+        timeFilter: _searchTimeFilter,
+        limit: 30,
+        config: widget.appState.spoofConfig,
+        session: widget.appState.activeSession,
+        onRefreshSession: widget.appState.refreshActiveSession,
+      );
+      final subsFuture = widget.appState.api.searchSubredditsPage(
+        query: q,
+        limit: 30,
+        config: widget.appState.spoofConfig,
+        session: widget.appState.activeSession,
+        onRefreshSession: widget.appState.refreshActiveSession,
+      );
+      final autoFuture = widget.appState.api.autocompleteSubreddits(
+        query: q,
+        limit: 8,
+        config: widget.appState.spoofConfig,
+        session: widget.appState.activeSession,
+        onRefreshSession: widget.appState.refreshActiveSession,
+      );
+
+      final postsPage = await postsFuture;
+      final subsPage = await subsFuture;
+      final autoSubs = await autoFuture;
+      if (!mounted || _activeQuery != q) return;
+
+      final rankedSubs = SubredditSearchRanker.rank(
+        query: q,
+        candidates: [...autoSubs, ...subsPage.subreddits],
+        favorites: widget.appState.favoriteSubreddits,
+        recents: widget.appState.recentSubreddits,
+      );
+
       setState(() {
-        _postResults = results[0] as List<RedditPost>;
-        _subResults = results[1] as List<RedditSubreddit>;
+        _postResults = postsPage.posts;
+        _postsAfter = postsPage.after;
+        _postsReachedEnd = postsPage.after == null;
+        _subResults = rankedSubs.ranked;
+        _bestSubResult = rankedSubs.bestMatch;
+        _bestSubIsTypoCorrection = rankedSubs.isTypoCorrection;
+        _subsAfter = subsPage.after;
+        _subsReachedEnd = subsPage.after == null;
         _searching = false;
       });
     } catch (_) {
       if (mounted) setState(() => _searching = false);
+    }
+  }
+
+  Future<void> _loadMorePosts() async {
+    if (_postsLoadingMore ||
+        _postsReachedEnd ||
+        _postsAfter == null ||
+        _activeQuery.isEmpty) {
+      return;
+    }
+    final q = _activeQuery;
+    setState(() => _postsLoadingMore = true);
+    try {
+      final page = await widget.appState.api.searchPostsPage(
+        query: q,
+        sort: _searchSort,
+        timeFilter: _searchTimeFilter,
+        limit: 30,
+        after: _postsAfter,
+        config: widget.appState.spoofConfig,
+        session: widget.appState.activeSession,
+        onRefreshSession: widget.appState.refreshActiveSession,
+      );
+      if (!mounted || _activeQuery != q) return;
+      final existing = _postResults.map((p) => p.id).toSet();
+      final next = page.posts.where((p) => existing.add(p.id)).toList();
+      setState(() {
+        if (next.isNotEmpty) _postResults = [..._postResults, ...next];
+        _postsAfter = page.after;
+        _postsReachedEnd = page.after == null || page.posts.isEmpty;
+        _postsLoadingMore = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _postsLoadingMore = false);
+    }
+  }
+
+  Future<void> _loadMoreSubreddits() async {
+    if (_subsLoadingMore ||
+        _subsReachedEnd ||
+        _subsAfter == null ||
+        _activeQuery.isEmpty) {
+      return;
+    }
+    final q = _activeQuery;
+    setState(() => _subsLoadingMore = true);
+    try {
+      final page = await widget.appState.api.searchSubredditsPage(
+        query: q,
+        limit: 30,
+        after: _subsAfter,
+        config: widget.appState.spoofConfig,
+        session: widget.appState.activeSession,
+        onRefreshSession: widget.appState.refreshActiveSession,
+      );
+      if (!mounted || _activeQuery != q) return;
+      final existing = _subResults.map((s) => s.name.toLowerCase()).toSet();
+      final next = page.subreddits
+          .where((s) => existing.add(s.name.toLowerCase()))
+          .toList();
+      setState(() {
+        if (next.isNotEmpty) _subResults = [..._subResults, ...next];
+        _subsAfter = page.after;
+        _subsReachedEnd = page.after == null || page.subreddits.isEmpty;
+        _subsLoadingMore = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _subsLoadingMore = false);
     }
   }
 
@@ -229,9 +478,24 @@ class _SearchScreenState extends State<SearchScreen> {
     await widget.appState.markPostHidden(post);
   }
 
+  void _openSubreddit(String name) {
+    _focusNode.unfocus();
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => FeedScreen(
+          appState: widget.appState,
+          initialSubreddit: name,
+          showBackButton: true,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = widget.appState.palette;
+    final rawQuery = _queryCtrl.text.trim();
+    final showLiveSuggestions = !_hasSearched && rawQuery.isNotEmpty;
 
     return Scaffold(
       appBar: AppBar(
@@ -279,7 +543,7 @@ class _SearchScreenState extends State<SearchScreen> {
                       )
                     : null,
               ),
-              onChanged: (_) => setState(() {}),
+              onChanged: _onQueryChanged,
             ),
           ),
           if (_hasSearched)
@@ -289,8 +553,16 @@ class _SearchScreenState extends State<SearchScreen> {
                 palette: palette,
                 selected: _resultMode,
                 segments: [
-                  (value: 0, label: 'Posts (${_postResults.length})'),
-                  (value: 1, label: 'Subreddits (${_subResults.length})'),
+                  (
+                    value: 0,
+                    label:
+                        'Posts (${_postResults.length}${!_postsReachedEnd && _postResults.isNotEmpty ? '+' : ''})',
+                  ),
+                  (
+                    value: 1,
+                    label:
+                        'Subreddits (${_subResults.length}${!_subsReachedEnd && _subResults.isNotEmpty ? '+' : ''})',
+                  ),
                 ],
                 onChanged: (next) => setState(() => _resultMode = next),
               ),
@@ -300,10 +572,156 @@ class _SearchScreenState extends State<SearchScreen> {
                 ? const Center(child: CircularProgressIndicator())
                 : _hasSearched
                     ? _buildSearchResults(palette)
-                    : _buildDefaultDiscovery(palette),
+                    : showLiveSuggestions
+                        ? _buildLiveSuggestions(palette, rawQuery)
+                        : _buildDefaultDiscovery(palette),
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildLiveSuggestions(dynamic palette, String rawQuery) {
+    final cleanSub = SubredditSearchRanker.normalizeQuery(rawQuery);
+    final isSingleToken = !rawQuery.contains(' ');
+    final otherSuggestions = _liveSuggestions
+        .where(
+          (s) =>
+              _liveBestMatch == null ||
+              s.name.toLowerCase() != _liveBestMatch!.name.toLowerCase(),
+        )
+        .toList();
+
+    return ListView(
+      padding: EdgeInsets.fromLTRB(
+        16,
+        2,
+        16,
+        widget.appState.liquidGlassNav ? 104 : 24,
+      ),
+      children: [
+        if (_liveBestMatch != null) ...[
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Row(
+              children: [
+                Icon(
+                  _liveIsTypoCorrection
+                      ? Icons.auto_fix_high_rounded
+                      : Icons.stars_rounded,
+                  size: 14,
+                  color: palette.accent,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  _liveIsTypoCorrection
+                      ? 'DID YOU MEAN'
+                      : 'CLOSEST MATCH',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.9,
+                    color: palette.accent,
+                  ),
+                ),
+                if (_loadingSuggestions) ...[
+                  const SizedBox(width: 8),
+                  const SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(strokeWidth: 1.8),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          _buildSubTile(
+            _liveBestMatch!,
+            palette,
+            badgeText: _liveIsTypoCorrection ? 'Closest match' : 'Best match',
+            highlight: true,
+          ),
+          const SizedBox(height: 6),
+        ] else if (_loadingSuggestions) ...[
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 14),
+            child: Row(
+              children: [
+                const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  'Finding closest communities for "$rawQuery"…',
+                  style: TextStyle(color: palette.mutedText, fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+        ],
+
+        // Quick Search & Jump actions
+        Card(
+          margin: const EdgeInsets.only(bottom: 10),
+          child: Column(
+            children: [
+              ListTile(
+                dense: true,
+                leading: Icon(Icons.search_rounded, color: palette.accent),
+                title: Text(
+                  'Search posts & subreddits for "$rawQuery"',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                trailing: const Icon(Icons.arrow_forward_rounded, size: 18),
+                onTap: () => _runSearch(rawQuery),
+              ),
+              if (isSingleToken && cleanSub.isNotEmpty) ...[
+                Divider(
+                  height: 0.5,
+                  thickness: 0.5,
+                  color: palette.separator.withValues(alpha: 0.5),
+                ),
+                ListTile(
+                  dense: true,
+                  leading: Icon(Icons.person_search_rounded,
+                      color: palette.mutedText),
+                  title: Text('Go to u/$cleanSub'),
+                  trailing: const Icon(Icons.chevron_right_rounded, size: 18),
+                  onTap: () {
+                    _focusNode.unfocus();
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => UserProfileScreen(
+                          appState: widget.appState,
+                          username: cleanSub,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+
+        if (otherSuggestions.isNotEmpty) ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(2, 4, 2, 8),
+            child: Text(
+              'SUGGESTED COMMUNITIES',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.9,
+                color: palette.mutedText,
+              ),
+            ),
+          ),
+          ...otherSuggestions.map((sub) => _buildSubTile(sub, palette)),
+        ],
+      ],
     );
   }
 
@@ -357,15 +775,55 @@ class _SearchScreenState extends State<SearchScreen> {
               style: TextStyle(color: palette.mutedText)),
         );
       }
-      return ListView.builder(
-        padding: EdgeInsets.fromLTRB(
-          16,
-          4,
-          16,
-          widget.appState.liquidGlassNav ? 104 : 24,
+      return NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          if (!_subsLoadingMore &&
+              !_subsReachedEnd &&
+              n.metrics.pixels >= n.metrics.maxScrollExtent - 500) {
+            _loadMoreSubreddits();
+          }
+          return false;
+        },
+        child: ListView.builder(
+          padding: EdgeInsets.fromLTRB(
+            16,
+            4,
+            16,
+            widget.appState.liquidGlassNav ? 104 : 24,
+          ),
+          itemCount: _subResults.length + (!_subsReachedEnd ? 1 : 0),
+          itemBuilder: (_, i) {
+            if (i >= _subResults.length) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 16),
+                child: Center(
+                  child: _subsLoadingMore
+                      ? const SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(strokeWidth: 2.2),
+                        )
+                      : TextButton(
+                          onPressed: _loadMoreSubreddits,
+                          child: const Text('Load more subreddits'),
+                        ),
+                ),
+              );
+            }
+            final sub = _subResults[i];
+            final isBest = i == 0 &&
+                _bestSubResult != null &&
+                sub.name.toLowerCase() == _bestSubResult!.name.toLowerCase();
+            return _buildSubTile(
+              sub,
+              palette,
+              badgeText: isBest
+                  ? (_bestSubIsTypoCorrection ? 'Closest match' : 'Best match')
+                  : null,
+              highlight: isBest,
+            );
+          },
         ),
-        itemCount: _subResults.length,
-        itemBuilder: (_, i) => _buildSubTile(_subResults[i], palette),
       );
     }
 
@@ -375,56 +833,99 @@ class _SearchScreenState extends State<SearchScreen> {
             style: TextStyle(color: palette.mutedText)),
       );
     }
-    return ListView.separated(
-      padding: EdgeInsets.only(
-        bottom: widget.appState.liquidGlassNav ? 104 : 24,
-      ),
-      itemCount: _postResults.length,
-      separatorBuilder: (_, _) => Divider(
-        height: 0.7,
-        thickness: 0.7,
-        color: palette.separator.withValues(alpha: 0.55),
-      ),
-      itemBuilder: (_, i) {
-        final p = _postResults[i];
-        return PostCard(
-          post: p,
-          appState: widget.appState,
-          onTap: () => Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => PostDetailScreen(
-                appState: widget.appState,
-                initialPost: p,
-                permalink: p.permalink,
-              ),
-            ),
-          ),
-          onTapSubreddit: () => Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => FeedScreen(
-                appState: widget.appState,
-                initialSubreddit: p.subreddit,
-                showBackButton: true,
-              ),
-            ),
-          ),
-          onUpvote: () => _voteSearchPost(i, 1),
-          onDownvote: () => _voteSearchPost(i, -1),
-          onSave: () => _toggleSaveSearchPost(i),
-          onHide: () => _hideSearchPost(p),
-        );
+    return NotificationListener<ScrollNotification>(
+      onNotification: (n) {
+        if (!_postsLoadingMore &&
+            !_postsReachedEnd &&
+            n.metrics.pixels >= n.metrics.maxScrollExtent - 500) {
+          _loadMorePosts();
+        }
+        return false;
       },
+      child: ListView.separated(
+        cacheExtent: 550,
+        addAutomaticKeepAlives: false,
+        padding: EdgeInsets.only(
+          bottom: widget.appState.liquidGlassNav ? 104 : 24,
+        ),
+        itemCount: _postResults.length + (!_postsReachedEnd ? 1 : 0),
+        separatorBuilder: (_, _) => Divider(
+          height: 0.7,
+          thickness: 0.7,
+          color: palette.separator.withValues(alpha: 0.55),
+        ),
+        itemBuilder: (_, i) {
+          if (i >= _postResults.length) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 20),
+              child: Center(
+                child: _postsLoadingMore
+                    ? const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(strokeWidth: 2.2),
+                      )
+                    : TextButton(
+                        onPressed: _loadMorePosts,
+                        child: const Text('Load more posts'),
+                      ),
+              ),
+            );
+          }
+          final p = _postResults[i];
+          return PostCard(
+            key: ValueKey(p.id),
+            post: p,
+            appState: widget.appState,
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => PostDetailScreen(
+                  appState: widget.appState,
+                  initialPost: p,
+                  permalink: p.permalink,
+                ),
+              ),
+            ),
+            onTapSubreddit: () => _openSubreddit(p.subreddit),
+            onUpvote: () => _voteSearchPost(i, 1),
+            onDownvote: () => _voteSearchPost(i, -1),
+            onSave: () => _toggleSaveSearchPost(i),
+            onHide: () => _hideSearchPost(p),
+          );
+        },
+      ),
     );
   }
 
-  Widget _buildSubTile(RedditSubreddit sub, dynamic palette) {
+  Widget _buildSubTile(
+    RedditSubreddit sub,
+    dynamic palette, {
+    String? badgeText,
+    bool highlight = false,
+  }) {
     final hasIcon = sub.iconUrl != null && sub.iconUrl!.startsWith('http');
+    final membersText = _formatMembers(sub.subscribers);
+    final subtitleText = sub.description.isNotEmpty
+        ? (membersText.isNotEmpty
+            ? '$membersText • ${sub.description}'
+            : sub.description)
+        : (membersText.isNotEmpty ? membersText : 'Community');
+
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
+      shape: highlight
+          ? RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(
+                color: palette.accent.withValues(alpha: 0.65),
+                width: 1.2,
+              ),
+            )
+          : null,
       child: ListTile(
         leading: GestureDetector(
           onTap: hasIcon
-              ? () => Navigator.of(context).push(
+              ? () => Navigator.of(context, rootNavigator: true).push(
                     MaterialPageRoute(
                       builder: (_) => MediaViewerScreen(
                         appState: widget.appState,
@@ -454,28 +955,44 @@ class _SearchScreenState extends State<SearchScreen> {
                 : null,
           ),
         ),
-        title: Text(
-          'r/${sub.name}',
-          style: const TextStyle(fontWeight: FontWeight.w700),
+        title: Row(
+          children: [
+            Flexible(
+              child: Text(
+                'r/${sub.name}',
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+            if (badgeText != null) ...[
+              const SizedBox(width: 8),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: palette.accent.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  badgeText,
+                  style: TextStyle(
+                    color: palette.accent,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+          ],
         ),
         subtitle: Text(
-          sub.description.isNotEmpty
-              ? sub.description
-              : '${sub.subscribers} members',
+          subtitleText,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(color: palette.mutedText, fontSize: 12.5),
         ),
         trailing: const Icon(Icons.chevron_right_rounded),
-        onTap: () => Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) => FeedScreen(
-              appState: widget.appState,
-              initialSubreddit: sub.name,
-              showBackButton: true,
-            ),
-          ),
-        ),
+        onTap: () => _openSubreddit(sub.name),
       ),
     );
   }
