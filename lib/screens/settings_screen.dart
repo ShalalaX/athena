@@ -5,13 +5,19 @@ import '../services/app_state.dart';
 import '../services/custom_json_endpoint_service.dart';
 import '../services/openapi_discovery_service.dart';
 import '../theme/athena_themes.dart';
+import '../widgets/ios_grouped_section.dart';
 import 'morphe_tweaks_screen.dart';
 import 'spoof_client_setup_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   final AppState appState;
+  final bool embeddedInTab;
 
-  const SettingsScreen({super.key, required this.appState});
+  const SettingsScreen({
+    super.key,
+    required this.appState,
+    this.embeddedInTab = false,
+  });
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -291,10 +297,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
         final session = state.activeSession;
 
         return Scaffold(
-          appBar: AppBar(title: const Text('Settings')),
+          appBar: AppBar(
+            automaticallyImplyLeading: !widget.embeddedInTab,
+            centerTitle: true,
+            title: const Text('Settings'),
+          ),
           body: SafeArea(
             child: ListView(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 36),
+              padding: EdgeInsets.fromLTRB(
+                16,
+                10,
+                16,
+                state.liquidGlassNav ? 104 : 36,
+              ),
               children: [
                 if (materialLayout) ...[
                   TextField(
@@ -308,33 +323,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   const SizedBox(height: 14),
                 ],
 
-                // --- PROMINENT MORPHE TWEAKS ENTRY ---
+                // --- PROMINENT MORPHE TWEAKS ENTRY (iOS badge style) ---
                 if (_matches('Morphe Tweaks Boost patches undelete media swipe'))
                   Card(
                     child: ListTile(
                       contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 16,
+                        horizontal: 14,
                         vertical: 6,
                       ),
-                      leading: Container(
-                        width: 42,
-                        height: 42,
-                        decoration: BoxDecoration(
-                          color: palette.accent.withValues(alpha: 0.16),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child:
-                            Icon(Icons.extension_rounded, color: palette.accent),
+                      leading: const IosIconBadge(
+                        icon: Icons.extension_rounded,
+                        color: Color(0xFFBF5AF2),
+                        size: 36,
                       ),
                       title: const Text(
                         'Morphe Tweaks',
                         style: TextStyle(
-                            fontWeight: FontWeight.w800, fontSize: 16),
+                          fontWeight: FontWeight.w700,
+                          fontSize: 16,
+                        ),
                       ),
                       subtitle: Text(
-                        'All 48 Boost for Reddit patches • media, archives, /r/all, /s/, Redgifs, refresh rate',
-                        style:
-                            TextStyle(color: palette.mutedText, fontSize: 12.5),
+                        'All 48 Boost patches • media, archives, /r/all, /s/, Redgifs, refresh rate',
+                        style: TextStyle(
+                          color: palette.mutedText,
+                          fontSize: 12.5,
+                        ),
                       ),
                       trailing: const Icon(Icons.chevron_right_rounded),
                       onTap: () => Navigator.of(context).push(
@@ -621,50 +635,127 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           onTap: () => _openAccentColorDialog(context),
                         ),
                         const Divider(indent: 56),
+                        // Comment Thread Color Theme selector (Rainbow / Ocean / Sunset / Monochrome)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'Comment thread color theme',
+                                style: TextStyle(
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: kCommentThreadThemes.map((ct) {
+                                  final selected =
+                                      ct.id == state.commentThreadThemeId;
+                                  return ChoiceChip(
+                                    selected: selected,
+                                    onSelected: (_) =>
+                                        state.setCommentThreadTheme(ct.id),
+                                    label: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        for (final col in ct.colors.take(4))
+                                          Container(
+                                            width: 4,
+                                            height: 12,
+                                            margin:
+                                                const EdgeInsets.only(right: 2),
+                                            decoration: BoxDecoration(
+                                              color: col,
+                                              borderRadius:
+                                                  BorderRadius.circular(2),
+                                            ),
+                                          ),
+                                        const SizedBox(width: 5),
+                                        Text(ct.name),
+                                      ],
+                                    ),
+                                  );
+                                }).toList(),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const Divider(indent: 56),
                         SwitchListTile(
-                          secondary: Icon(Icons.blur_circular_rounded,
-                              color: _iconColor()),
-                          title: const Text('Liquid Glass floating bottom bar'),
+                          secondary: const IosIconBadge(
+                            icon: Icons.blur_circular_rounded,
+                            color: Color(0xFF5AC8FA),
+                          ),
+                          title: const Text('Floating Liquid Glass tab bar'),
                           subtitle: const Text(
-                            'Frosted translucent floating pill navigation bar',
+                            'Off = classic docked iOS tab bar • On = floating glass pill',
                           ),
                           value: state.liquidGlassNav,
                           onChanged: state.setLiquidGlassNav,
                         ),
                         const Divider(indent: 56),
                         SwitchListTile(
-                          secondary: Icon(Icons.swap_vert_rounded,
-                              color: _iconColor()),
-                          title: const Text('Hide bottom bar when scrolling'),
+                          secondary: const IosIconBadge(
+                            icon: Icons.swap_vert_rounded,
+                            color: Color(0xFF5E5CE6),
+                          ),
+                          title: const Text('Hide tab bar when scrolling'),
                           subtitle: const Text(
-                            'Optional — off by default so the menu bar stays visible',
+                            'Optional — off by default so the tab bar stays visible',
                           ),
                           value: state.autoHideBottomBar,
                           onChanged: state.setAutoHideBottomBar,
                         ),
                         const Divider(indent: 56),
                         SwitchListTile(
-                          secondary: Icon(Icons.view_headline_rounded,
-                              color: _iconColor()),
+                          secondary: const IosIconBadge(
+                            icon: Icons.view_headline_rounded,
+                            color: Color(0xFF0A84FF),
+                          ),
                           title: const Text('Compact post cards'),
-                          subtitle: const Text(
-                            'Compact rows with right-side thumbnails',
+                          subtitle: Text(
+                            state.compactThumbnailOnLeft
+                                ? 'Compact rows with left-side thumbnails'
+                                : 'Compact rows with right-side thumbnails',
                           ),
                           value: state.compactPosts,
                           onChanged: state.setCompactPosts,
                         ),
+                        if (state.compactPosts) ...[
+                          const Divider(indent: 56),
+                          SwitchListTile(
+                            secondary: const IosIconBadge(
+                              icon: Icons.photo_size_select_large_rounded,
+                              color: Color(0xFF32ADE6),
+                            ),
+                            title: const Text('Thumbnails on left side'),
+                            subtitle: const Text(
+                              'Classic iOS compact layout puts thumbnails on the left',
+                            ),
+                            value: state.compactThumbnailOnLeft,
+                            onChanged: state.setCompactThumbnailOnLeft,
+                          ),
+                        ],
                         const Divider(indent: 56),
                         SwitchListTile(
-                          secondary: Icon(Icons.format_bold_rounded,
-                              color: _iconColor()),
+                          secondary: const IosIconBadge(
+                            icon: Icons.format_bold_rounded,
+                            color: Color(0xFFFF9F0A),
+                          ),
                           title: const Text('Bold post titles'),
                           value: state.boldPostTitles,
                           onChanged: state.setBoldPostTitles,
                         ),
                         const Divider(indent: 56),
                         SwitchListTile(
-                          secondary: Icon(Icons.arrow_upward_rounded,
-                              color: _iconColor()),
+                          secondary: const IosIconBadge(
+                            icon: Icons.arrow_upward_rounded,
+                            color: Color(0xFFFF6B35),
+                          ),
                           title: const Text('Vote arrows use theme accent'),
                           value: state.voteArrowsUseAccent,
                           onChanged: state.setVoteArrowsUseAccent,
@@ -1166,7 +1257,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             style: TextStyle(fontWeight: FontWeight.w700),
                           ),
                           subtitle: const Text(
-                            'v1.4.0 • Spoof Client OAuth • uBlock Shield Browser • Wayback & Native Removal Scanner • 48 Morphe Tweaks',
+                            'v2.0.0 • Spoof Client OAuth • uBlock Shield Browser • Wayback & Native Removal Scanner • 48 Morphe Tweaks',
                           ),
                         ),
                         const Divider(indent: 56),
@@ -1227,6 +1318,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           builder: (ctx) => SimpleDialog(
             title: Text(title),
             children: SwipeAction.values
+                .where(
+                  (a) => a != SwipeAction.reply && a != SwipeAction.collapse,
+                )
                 .map(
                   (a) => ListTile(
                     leading: Icon(a.icon, color: a.color),

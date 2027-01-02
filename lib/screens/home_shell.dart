@@ -12,16 +12,19 @@ import 'feed_screen.dart';
 import 'inbox_screen.dart';
 import 'profile_screen.dart';
 import 'search_screen.dart';
+import 'settings_screen.dart';
 import 'subscriptions_screen.dart';
 
-/// Athena 5-tab navigation shell with:
-/// - Full Android lifecycle management (`WidgetsBindingObserver`) that releases
-///   ExoPlayer MediaCodec decoders, trims live images, flushes pending prefs,
-///   suspends `BackdropFilter` blur while backgrounded, and recycles stale Doze
-///   HTTP sockets on resume.
-/// - Lazy tab initialization + `TickerMode` gating so cold start only mounts
-///   and loads the active tab instead of firing 13 parallel API requests.
-/// - Zero-rebuild scroll bar visibility driven via `ValueNotifier<bool>`.
+/// Athena 2.0 5-tab iOS-style navigation shell:
+///   1. **Posts** (nested Navigator: Subreddits root → Home/Subreddit Feed,
+///      with `< Subreddits` edge-swipe back & tap-tab-to-pop-to-Subreddits!)
+///   2. **Inbox**
+///   3. **Account** (displays signed-in username)
+///   4. **Search**
+///   5. **Settings**
+///
+/// Preserves full Android lifecycle protections (`WidgetsBindingObserver`),
+/// lazy tab initialization, `TickerMode` gating, and zero-rebuild scroll hide.
 class HomeShell extends StatefulWidget {
   final AppState appState;
 
@@ -34,11 +37,12 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   int _selectedIndex = 0;
   final ValueNotifier<bool> _navVisible = ValueNotifier<bool>(true);
+  final GlobalKey<NavigatorState> _postsNavKey = GlobalKey<NavigatorState>();
   double _scrollDeltaAccum = 0;
   bool _isAppResumed = true;
   DateTime? _backgroundedAt;
 
-  // Lazy tab slots — only tab 0 (Home) mounts on cold start.
+  // Lazy tab slots — only tab 0 (Posts) mounts on cold start.
   final List<Widget?> _tabPages = List<Widget?>.filled(5, null);
 
   @override
@@ -70,7 +74,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused) {
-      if (_isAppResumed) {
+      if (_isAppResumed && mounted) {
         _backgroundedAt ??= DateTime.now();
         setState(() => _isAppResumed = false);
       }
@@ -87,7 +91,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       if (!_isAppResumed && mounted) {
         setState(() => _isAppResumed = true);
       }
-      // Recycle stale keep-alive HTTP sockets after >10s in background/Doze
       if (bgDuration > const Duration(seconds: 10)) {
         widget.appState.resetHttpClients();
       }
@@ -102,24 +105,73 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     PaintingBinding.instance.imageCache.clearLiveImages();
   }
 
+  Widget _buildPostsNavigator() {
+    return Navigator(
+      key: _postsNavKey,
+      observers: [_PostsVideoLifecycleObserver()],
+      onGenerateInitialRoutes: (navigator, initialRoute) => [
+        MaterialPageRoute<void>(
+          builder: (_) => SubscriptionsScreen(
+            appState: widget.appState,
+            embeddedInPostsTab: true,
+            onSelectSubreddit: (sub) {
+              _postsNavKey.currentState?.push(
+                MaterialPageRoute<void>(
+                  builder: (_) => FeedScreen(
+                    appState: widget.appState,
+                    initialSubreddit: sub,
+                    showBackButton: true,
+                    backButtonLabel: 'Subreddits',
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        MaterialPageRoute<void>(
+          builder: (_) => FeedScreen(
+            appState: widget.appState,
+            initialSubreddit: 'home',
+            showBackButton: true,
+            backButtonLabel: 'Subreddits',
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _createTabPage(int index) {
     switch (index) {
       case 0:
-        return FeedScreen(appState: widget.appState, initialSubreddit: 'home');
+        return _buildPostsNavigator();
       case 1:
-        return SearchScreen(appState: widget.appState);
-      case 2:
-        return SubscriptionsScreen(appState: widget.appState);
-      case 3:
         return InboxScreen(appState: widget.appState);
+      case 2:
+        return ProfileScreen(appState: widget.appState);
+      case 3:
+        return SearchScreen(appState: widget.appState);
       case 4:
       default:
-        return ProfileScreen(appState: widget.appState);
+        return SettingsScreen(
+          appState: widget.appState,
+          embeddedInTab: true,
+        );
     }
   }
 
   void _selectTab(int idx) {
     HapticFeedback.selectionClick();
+    if (idx == 0 && _selectedIndex == 0) {
+      // Classic iOS shortcut: re-tapping Posts pops smoothly to Subreddits list
+      final nav = _postsNavKey.currentState;
+      if (nav != null && nav.canPop()) {
+        InlineVideoCoordinator.releaseAll();
+        nav.popUntil((route) => route.isFirst);
+      }
+      _navVisible.value = true;
+      return;
+    }
+
     if (_tabPages[idx] == null) {
       _tabPages[idx] = _createTabPage(idx);
     }
@@ -138,14 +190,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       url: uri,
     );
   }
-
-  static const _tabs = [
-    (Icons.home_outlined, Icons.home_rounded, 'Home'),
-    (Icons.search_rounded, Icons.search_rounded, 'Search'),
-    (Icons.subscriptions_outlined, Icons.subscriptions_rounded, 'Subs'),
-    (Icons.inbox_outlined, Icons.inbox_rounded, 'Inbox'),
-    (Icons.person_outline_rounded, Icons.person_rounded, 'Profile'),
-  ];
 
   bool _onScrollNotification(ScrollNotification notification) {
     if (!widget.appState.autoHideBottomBar) {
@@ -172,11 +216,26 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     return false;
   }
 
+  List<(IconData, IconData, String)> _buildTabs() {
+    final user = widget.appState.activeSession?.username;
+    final accountLabel = (user != null && user.isNotEmpty)
+        ? (user.length > 10 ? '${user.substring(0, 9)}…' : user)
+        : 'Account';
+    return [
+      (Icons.article_outlined, Icons.article_rounded, 'Posts'),
+      (Icons.mail_outline_rounded, Icons.mail_rounded, 'Inbox'),
+      (Icons.person_outline_rounded, Icons.person_rounded, accountLabel),
+      (Icons.search_rounded, Icons.search_rounded, 'Search'),
+      (Icons.settings_outlined, Icons.settings_rounded, 'Settings'),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = widget.appState.palette;
     final liquidGlass = widget.appState.liquidGlassNav;
     final autoHide = widget.appState.autoHideBottomBar;
+    final tabs = _buildTabs();
 
     final stack = IndexedStack(
       index: _selectedIndex,
@@ -189,66 +248,140 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       ],
     );
 
-    final bodyWithScrollListener = autoHide
-        ? NotificationListener<ScrollNotification>(
-            onNotification: _onScrollNotification,
-            child: stack,
-          )
-        : stack;
+    // Keep NotificationListener mounted unconditionally so toggling
+    // autoHideBottomBar never changes tree depth or unmounts active tabs!
+    final bodyWithScrollListener = NotificationListener<ScrollNotification>(
+      onNotification: _onScrollNotification,
+      child: stack,
+    );
 
-    if (!liquidGlass) {
-      return Scaffold(
-        extendBody: autoHide,
-        body: bodyWithScrollListener,
-        bottomNavigationBar: ValueListenableBuilder<bool>(
-          valueListenable: _navVisible,
-          builder: (_, navVisible, child) {
-            final effectiveVisible = !autoHide || navVisible;
-            return IgnorePointer(
-              ignoring: !effectiveVisible,
-              child: AnimatedSlide(
-                duration: const Duration(milliseconds: 200),
-                curve: Curves.easeOutCubic,
-                offset: effectiveVisible ? Offset.zero : const Offset(0, 1.1),
-                child: child,
-              ),
-            );
-          },
-          child: Container(
-            decoration: BoxDecoration(
-              color: palette.bar,
-              border: Border(
-                top: BorderSide(color: palette.separator, width: 0.7),
+    // Handle Android system back button inside nested Posts navigator first
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_selectedIndex == 0) {
+          final nav = _postsNavKey.currentState;
+          if (nav != null && nav.canPop()) {
+            nav.pop();
+            return;
+          }
+        } else {
+          _selectTab(0);
+          return;
+        }
+        SystemNavigator.pop();
+      },
+      child: !liquidGlass
+          ? _buildClassicIosShell(
+              palette: palette,
+              autoHide: autoHide,
+              tabs: tabs,
+              body: bodyWithScrollListener,
+            )
+          : _buildLiquidGlassShell(
+              palette: palette,
+              autoHide: autoHide,
+              tabs: tabs,
+              body: bodyWithScrollListener,
+            ),
+    );
+  }
+
+  /// Classic crisp docked iOS Tab Bar (default in Athena 2.0) — ultra-clean
+  /// 0.5px top hairline, minimal icon+label layout, zero heavy Material pills.
+  Widget _buildClassicIosShell({
+    required dynamic palette,
+    required bool autoHide,
+    required List<(IconData, IconData, String)> tabs,
+    required Widget body,
+  }) {
+    return Scaffold(
+      extendBody: autoHide,
+      body: body,
+      bottomNavigationBar: ValueListenableBuilder<bool>(
+        valueListenable: _navVisible,
+        builder: (_, navVisible, child) {
+          final effectiveVisible = !autoHide || navVisible;
+          return IgnorePointer(
+            ignoring: !effectiveVisible,
+            child: AnimatedSlide(
+              duration: const Duration(milliseconds: 200),
+              curve: Curves.easeOutCubic,
+              offset: effectiveVisible ? Offset.zero : const Offset(0, 1.1),
+              child: child,
+            ),
+          );
+        },
+        child: Container(
+          decoration: BoxDecoration(
+            color: palette.bar,
+            border: Border(
+              top: BorderSide(
+                color: palette.separator.withValues(alpha: 0.7),
+                width: 0.5,
               ),
             ),
-            child: SafeArea(
-              top: false,
-              child: NavigationBar(
-                height: 64,
-                selectedIndex: _selectedIndex,
-                onDestinationSelected: _selectTab,
-                destinations: _tabs
-                    .map(
-                      (t) => NavigationDestination(
-                        icon: Icon(t.$1),
-                        selectedIcon: Icon(t.$2),
-                        label: t.$3,
+          ),
+          child: SafeArea(
+            top: false,
+            child: SizedBox(
+              height: 54,
+              child: Row(
+                children: [
+                  for (var i = 0; i < tabs.length; i++)
+                    Expanded(
+                      child: InkWell(
+                        onTap: () => _selectTab(i),
+                        splashColor: Colors.transparent,
+                        highlightColor: Colors.transparent,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              _selectedIndex == i ? tabs[i].$2 : tabs[i].$1,
+                              size: 24,
+                              color: _selectedIndex == i
+                                  ? palette.accent
+                                  : palette.mutedText,
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              tabs[i].$3,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: _selectedIndex == i
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: _selectedIndex == i
+                                    ? palette.accent
+                                    : palette.mutedText,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    )
-                    .toList(),
+                    ),
+                ],
               ),
             ),
           ),
         ),
-      );
-    }
+      ),
+    );
+  }
 
-    // Liquid Glass floating translucent bottom pill:
-    // - BoxShadow lives OUTSIDE ClipRRect so it isn't wasted/clipped.
-    // - BackdropFilter blur is bypassed while backgrounded/resuming or hidden,
-    //   preventing Impeller Vulkan readback stalls over hardware video textures.
+  /// Optional Floating Liquid Glass bottom bar (configurable in Settings → Appearance).
+  Widget _buildLiquidGlassShell({
+    required dynamic palette,
+    required bool autoHide,
+    required List<(IconData, IconData, String)> tabs,
+    required Widget body,
+  }) {
     final pillContent = Container(
-      height: 60,
+      height: 58,
       padding: const EdgeInsets.symmetric(horizontal: 8),
       decoration: BoxDecoration(
         color: palette.bar.withValues(alpha: _isAppResumed ? 0.86 : 0.96),
@@ -261,15 +394,15 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceAround,
         children: [
-          for (var i = 0; i < _tabs.length; i++)
-            _buildGlassTabItem(i, palette),
+          for (var i = 0; i < tabs.length; i++)
+            _buildGlassTabItem(i, tabs[i], palette),
         ],
       ),
     );
 
     return Scaffold(
       extendBody: true,
-      body: bodyWithScrollListener,
+      body: body,
       bottomNavigationBar: ValueListenableBuilder<bool>(
         valueListenable: _navVisible,
         builder: (_, navVisible, _) {
@@ -317,10 +450,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildGlassTabItem(int index, dynamic palette) {
+  Widget _buildGlassTabItem(
+    int index,
+    (IconData, IconData, String) tab,
+    dynamic palette,
+  ) {
     final selected = _selectedIndex == index;
-    final tab = _tabs[index];
-
     return Expanded(
       child: InkWell(
         borderRadius: BorderRadius.circular(22),
@@ -339,14 +474,16 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             children: [
               Icon(
                 selected ? tab.$2 : tab.$1,
-                size: 22,
+                size: 21,
                 color: selected ? palette.accent : palette.mutedText,
               ),
               const SizedBox(height: 2),
               Text(
                 tab.$3,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 10.5,
+                  fontSize: 10,
                   fontWeight: selected ? FontWeight.w800 : FontWeight.w500,
                   color: selected ? palette.accent : palette.mutedText,
                 ),
@@ -356,5 +493,28 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         ),
       ),
     );
+  }
+}
+
+/// Releases inline feed video decoders whenever another route (PostDetailScreen,
+/// UserProfileScreen, another subreddit) is pushed over the feed, and restores
+/// visibility checks when returning.
+class _PostsVideoLifecycleObserver extends NavigatorObserver {
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (previousRoute != null) {
+      InlineVideoCoordinator.releaseAll();
+    }
+  }
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    InlineVideoCoordinator.releaseAll();
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    InlineVideoCoordinator.releaseAll();
+    InlineVideoCoordinator.notifyRouteReturned();
   }
 }

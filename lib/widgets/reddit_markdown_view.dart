@@ -61,10 +61,10 @@ class _RedditMarkdownViewState extends State<RedditMarkdownView> {
   static final RegExp _quotePrefixRegex = RegExp(r'^>\s?');
   static final RegExp _headingPrefixRegex = RegExp(r'^#{1,6}\s*');
   static final RegExp _tokenRegex = RegExp(
-    r'(!?\[[^\]]*\]\(https?://[^)\s]+\))|(https?://[^\s<>"]+)|(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\n]+\*)',
+    r'(!?\[[^\]]*\]\(https?://[^)\s]+\))|(https?://[^\s\])<>"]+)|(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\n]+\*)',
   );
 
-  final List<TapGestureRecognizer> _recognizers = [];
+  final Map<String, TapGestureRecognizer> _recognizers = {};
   List<_MdBlock> _blocks = const [];
   List<_InlineMediaEntry> _mediaEntries = const [];
 
@@ -91,10 +91,20 @@ class _RedditMarkdownViewState extends State<RedditMarkdownView> {
   }
 
   void _disposeRecognizers() {
-    for (final r in _recognizers) {
+    for (final r in _recognizers.values) {
       r.dispose();
     }
     _recognizers.clear();
+  }
+
+  TapGestureRecognizer _recognizerForUrl(String url) {
+    return _recognizers.putIfAbsent(
+      url,
+      () => TapGestureRecognizer()
+        ..onTap = () {
+          if (mounted) _handleUrlTap(context, url);
+        },
+    );
   }
 
   static bool _isInlineImageUrl(String url) {
@@ -112,9 +122,8 @@ class _RedditMarkdownViewState extends State<RedditMarkdownView> {
         host == 'external-preview.redd.it' ||
         host == 'i.imgur.com' ||
         host == 'i.ibb.co' ||
-        host == 'media.tenor.com' ||
-        host == 'c.tenor.com' ||
-        host == 'media1.tenor.com';
+        host == 'tenor.com' ||
+        host.endsWith('.tenor.com');
   }
 
   static bool _isGiphyUrl(String url) {
@@ -130,6 +139,7 @@ class _RedditMarkdownViewState extends State<RedditMarkdownView> {
   }
 
   void _reparse() {
+    _disposeRecognizers();
     final morphe = widget.appState.morphe;
     // Strip zero-width spaces Reddit sometimes uses for media-only comments
     var processed = widget.text.replaceAll('\u200b', '').trim();
@@ -385,8 +395,6 @@ class _RedditMarkdownViewState extends State<RedditMarkdownView> {
 
   @override
   Widget build(BuildContext context) {
-    // Re-create gesture recognizers cleanly on each build so none leak
-    _disposeRecognizers();
     if (_blocks.isEmpty && _mediaEntries.isEmpty) {
       return const SizedBox.shrink();
     }
@@ -608,9 +616,6 @@ class _RedditMarkdownViewState extends State<RedditMarkdownView> {
 
   TextSpan _linkSpan(BuildContext context, String label, String url) {
     final palette = widget.appState.palette;
-    final recognizer = TapGestureRecognizer()
-      ..onTap = () => _handleUrlTap(context, url);
-    _recognizers.add(recognizer);
     return TextSpan(
       text: label,
       style: TextStyle(
@@ -618,7 +623,7 @@ class _RedditMarkdownViewState extends State<RedditMarkdownView> {
         decoration: TextDecoration.underline,
         decorationColor: palette.accent.withValues(alpha: 0.5),
       ),
-      recognizer: recognizer,
+      recognizer: _recognizerForUrl(url),
     );
   }
 
@@ -806,7 +811,7 @@ class _RedditMarkdownViewState extends State<RedditMarkdownView> {
         (entry.candidateUrls.isEmpty && entry.mp4Url != null);
     final targetUrl = wantsVideo ? entry.mp4Url! : primaryImage;
 
-    Navigator.of(context).push(
+    Navigator.of(context, rootNavigator: true).push(
       MaterialPageRoute(
         builder: (_) => MediaViewerScreen(
           appState: widget.appState,

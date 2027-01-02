@@ -17,6 +17,8 @@ import 'media_viewer_screen.dart';
 ///   5. Alphabetized A–Z Subscriptions with draggable right-edge Alphabet Scrubber Rail!
 class SubscriptionsScreen extends StatefulWidget {
   final AppState appState;
+  final bool embeddedInPostsTab;
+  final void Function(String subreddit)? onSelectSubreddit;
 
   static const double kListTopPadding = 6.0;
   static const double kLetterHeaderHeight = 36.0;
@@ -47,7 +49,12 @@ class SubscriptionsScreen extends StatefulWidget {
     return offset;
   }
 
-  const SubscriptionsScreen({super.key, required this.appState});
+  const SubscriptionsScreen({
+    super.key,
+    required this.appState,
+    this.embeddedInPostsTab = false,
+    this.onSelectSubreddit,
+  });
 
   @override
   State<SubscriptionsScreen> createState() => _SubscriptionsScreenState();
@@ -72,10 +79,24 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
   double _cachedTopSectionsHeight = 0;
   final ValueNotifier<String?> _activeScrubLetter = ValueNotifier<String?>(null);
 
+  bool _hasLoadedOnce = false;
+
   @override
   void initState() {
     super.initState();
-    _load();
+    if (!widget.embeddedInPostsTab) {
+      _hasLoadedOnce = true;
+      _load();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_hasLoadedOnce && (ModalRoute.of(context)?.isCurrent ?? true)) {
+      _hasLoadedOnce = true;
+      _load();
+    }
   }
 
   @override
@@ -123,12 +144,17 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
   }
 
   void _openSubreddit(String name) {
+    if (widget.onSelectSubreddit != null) {
+      widget.onSelectSubreddit!(name);
+      return;
+    }
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => FeedScreen(
           appState: widget.appState,
           initialSubreddit: name,
           showBackButton: true,
+          backButtonLabel: 'Subreddits',
         ),
       ),
     );
@@ -274,7 +300,7 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
   }
 
   void _openIconViewer(String url, String title) {
-    Navigator.of(context).push(
+    Navigator.of(context, rootNavigator: true).push(
       MaterialPageRoute(
         builder: (_) => MediaViewerScreen(
           appState: widget.appState,
@@ -318,9 +344,11 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
             return a.compareTo(b);
           });
 
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _measureTopSectionsHeight();
-        });
+        if (ModalRoute.of(context)?.isCurrent ?? true) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _measureTopSectionsHeight();
+          });
+        }
 
         return Scaffold(
           appBar: AppBar(

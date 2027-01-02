@@ -168,9 +168,7 @@ class RedditApiService {
 
     http.Response? lastResponse;
     for (final uri in candidates) {
-      final res = await _http
-          .get(uri, headers: headers)
-          .timeout(const Duration(seconds: 15));
+      final res = await _getWithRetry(uri, headers: headers);
       lastResponse = res;
       if (res.statusCode >= 200 && res.statusCode < 300) {
         return _parseFeedResponse(res.body);
@@ -191,8 +189,8 @@ class RedditApiService {
     );
   }
 
-  FeedListing _parseFeedResponse(String body) {
-    final decoded = jsonDecode(body);
+  Future<FeedListing> _parseFeedResponse(String body) async {
+    final decoded = await _decodeJsonOffMainIfLarge(body);
     if (decoded is! Map<String, dynamic>) {
       return const FeedListing(posts: []);
     }

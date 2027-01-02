@@ -6,7 +6,7 @@ import '../screens/share_as_image_screen.dart';
 import '../screens/user_profile_screen.dart';
 import '../services/app_state.dart';
 import '../services/morphe_patch_services.dart';
-import '../theme/athena_themes.dart';
+import 'apollo_swipe_tile.dart';
 import 'reddit_markdown_view.dart';
 
 class CommentTile extends StatelessWidget {
@@ -187,36 +187,38 @@ class CommentTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = appState.palette;
-    final depthColor =
-        kThreadDepthColors[comment.depth % kThreadDepthColors.length];
-    final leftIndent = (comment.depth.clamp(0, 7) * 12.0);
+    final threadColors = appState.threadDepthColors;
+    final depthColor = threadColors[comment.depth % threadColors.length];
+    final leftIndent = (comment.depth.clamp(0, 7) * 11.0);
     final upvoteColor =
         appState.voteArrowsUseAccent ? palette.accent : palette.upvote;
 
     return RepaintBoundary(
-      child: Dismissible(
-        key: ValueKey('comment_swipe_${comment.id}'),
-        confirmDismiss: (direction) async {
-          HapticFeedback.lightImpact();
-          if (direction == DismissDirection.startToEnd) {
-            onUpvote();
-          } else {
-            onReply();
+      child: ApolloSwipeTile(
+        rightShort: SwipeAction.upvote,
+        rightLong: SwipeAction.downvote,
+        leftShort: SwipeAction.reply,
+        leftLong: comment.depth > 0 && onCollapseToRoot != null
+            ? SwipeAction.collapse
+            : SwipeAction.none,
+        onAction: (action) {
+          switch (action) {
+            case SwipeAction.upvote:
+              onUpvote();
+            case SwipeAction.downvote:
+              onDownvote();
+            case SwipeAction.reply:
+              onReply();
+            case SwipeAction.collapse:
+              if (onCollapseToRoot != null) {
+                onCollapseToRoot!();
+              } else {
+                onToggleCollapse();
+              }
+            default:
+              break;
           }
-          return false;
         },
-        background: Container(
-          color: upvoteColor.withValues(alpha: 0.2),
-          alignment: Alignment.centerLeft,
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: Icon(Icons.arrow_upward_rounded, color: upvoteColor),
-        ),
-        secondaryBackground: Container(
-          color: palette.accent.withValues(alpha: 0.2),
-          alignment: Alignment.centerRight,
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: Icon(Icons.reply_rounded, color: palette.accent),
-        ),
         child: InkWell(
           onTap: onOpenParentPost ?? onToggleCollapse,
           onLongPress: () {
@@ -231,12 +233,12 @@ class CommentTile extends StatelessWidget {
             color: highlighted
                 ? palette.accent.withValues(alpha: 0.12)
                 : palette.card,
-            padding: EdgeInsets.fromLTRB(12 + leftIndent, 10, 10, 10),
+            padding: EdgeInsets.fromLTRB(12 + leftIndent, 9, 10, 9),
             child: DecoratedBox(
               decoration: comment.depth > 0
                   ? BoxDecoration(
                       border: Border(
-                        left: BorderSide(color: depthColor, width: 2.5),
+                        left: BorderSide(color: depthColor, width: 2.2),
                       ),
                     )
                   : const BoxDecoration(),
@@ -254,7 +256,7 @@ class CommentTile extends StatelessWidget {
                     ],
                     _buildMetaRow(context, palette, upvoteColor),
                     if (!collapsed) ...[
-                      const SizedBox(height: 6),
+                      const SizedBox(height: 5),
                       RedditMarkdownView(
                         text: comment.body,
                         mediaMetadata: comment.mediaMetadata,
@@ -287,12 +289,22 @@ class CommentTile extends StatelessWidget {
                       ],
                     ] else if (hiddenChildCount > 0) ...[
                       const SizedBox(height: 4),
-                      Text(
-                        '+ $hiddenChildCount collapsed replies',
-                        style: TextStyle(
-                          color: palette.accent,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: palette.accent.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '+$hiddenChildCount',
+                          style: TextStyle(
+                            color: palette.accent,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
                     ],

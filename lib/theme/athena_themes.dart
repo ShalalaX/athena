@@ -1,3 +1,4 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 class AthenaThemePalette {
@@ -61,17 +62,25 @@ class AthenaThemePalette {
       canvasColor: background,
       cardColor: card,
       dividerColor: separator,
+      // Native iOS-style interactive edge-swipe back transitions on Android!
+      pageTransitionsTheme: const PageTransitionsTheme(
+        builders: {
+          TargetPlatform.android: CupertinoPageTransitionsBuilder(),
+          TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
+          TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
+        },
+      ),
       appBarTheme: AppBarTheme(
         backgroundColor: bar,
         foregroundColor: text,
         elevation: 0,
-        scrolledUnderElevation: 0.5,
-        centerTitle: false,
+        scrolledUnderElevation: 0.4,
+        centerTitle: true,
         titleTextStyle: TextStyle(
           color: text,
-          fontSize: 19,
+          fontSize: 17,
           fontWeight: FontWeight.w700,
-          letterSpacing: -0.3,
+          letterSpacing: -0.35,
         ),
       ),
       navigationBarTheme: NavigationBarThemeData(
@@ -149,14 +158,87 @@ class AthenaThemePalette {
   }
 }
 
-/// Rainbow thread depth colors for nested comment threads.
+/// Selectable comment thread depth color themes (iOS-style vibrant vertical bars).
+class CommentThreadColorTheme {
+  final String id;
+  final String name;
+  final List<Color> colors;
+
+  const CommentThreadColorTheme({
+    required this.id,
+    required this.name,
+    required this.colors,
+  });
+}
+
+const List<CommentThreadColorTheme> kCommentThreadThemes = [
+  CommentThreadColorTheme(
+    id: 'rainbow',
+    name: 'Rainbow',
+    colors: [
+      Color(0xFF0A84FF), // iOS Blue
+      Color(0xFF30D158), // iOS Green
+      Color(0xFFFFD60A), // iOS Yellow
+      Color(0xFFFF9F0A), // iOS Orange
+      Color(0xFFFF453A), // iOS Red
+      Color(0xFFBF5AF2), // iOS Purple
+    ],
+  ),
+  CommentThreadColorTheme(
+    id: 'ocean',
+    name: 'Ocean',
+    colors: [
+      Color(0xFF0A84FF),
+      Color(0xFF32ADE6),
+      Color(0xFF5AC8FA),
+      Color(0xFF64D2FF),
+      Color(0xFF2CD4BF),
+      Color(0xFF5E5CE6),
+    ],
+  ),
+  CommentThreadColorTheme(
+    id: 'sunset',
+    name: 'Sunset',
+    colors: [
+      Color(0xFFFF6B35),
+      Color(0xFFFF9F0A),
+      Color(0xFFFFD60A),
+      Color(0xFFFF453A),
+      Color(0xFFFF375F),
+      Color(0xFFBF5AF2),
+    ],
+  ),
+  CommentThreadColorTheme(
+    id: 'monochrome',
+    name: 'Monochrome',
+    colors: [
+      Color(0xFF8E8E93),
+      Color(0xFF636366),
+      Color(0xFF98989D),
+      Color(0xFF48484A),
+      Color(0xFFAEAEB2),
+      Color(0xFF636366),
+    ],
+  ),
+];
+
+List<Color> resolveThreadDepthColors(String themeId) {
+  return kCommentThreadThemes
+      .firstWhere(
+        (t) => t.id == themeId,
+        orElse: () => kCommentThreadThemes.first,
+      )
+      .colors;
+}
+
+/// Default Rainbow thread depth colors for nested comment threads.
 const List<Color> kThreadDepthColors = [
-  Color(0xFF4DA3FF), // Sapphire
-  Color(0xFF34C759), // Emerald
-  Color(0xFFFFB020), // Amber Gold
-  Color(0xFFFF5E7E), // Coral Rose
-  Color(0xFFA77BFF), // Violet
-  Color(0xFF2CD4BF), // Teal
+  Color(0xFF0A84FF), // iOS Blue
+  Color(0xFF30D158), // iOS Green
+  Color(0xFFFFD60A), // iOS Yellow
+  Color(0xFFFF9F0A), // iOS Orange
+  Color(0xFFFF453A), // iOS Red
+  Color(0xFFBF5AF2), // iOS Purple
 ];
 
 const List<AthenaThemePalette> kAthenaThemes = [

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../models/reddit_models.dart';
 import '../services/app_state.dart';
 import '../widgets/athena_shimmer.dart';
+import '../widgets/ios_grouped_section.dart';
 import '../widgets/post_card.dart';
 import '../widgets/sort_sheet.dart';
 import 'media_viewer_screen.dart';
@@ -14,12 +15,14 @@ class FeedScreen extends StatefulWidget {
   final AppState appState;
   final String initialSubreddit;
   final bool showBackButton;
+  final String? backButtonLabel;
 
   const FeedScreen({
     super.key,
     required this.appState,
     this.initialSubreddit = 'home',
     this.showBackButton = false,
+    this.backButtonLabel,
   });
 
   @override
@@ -676,105 +679,120 @@ class _FeedScreenState extends State<FeedScreen> {
     final bodyCtrl = TextEditingController();
     var kind = 'self';
 
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: widget.appState.palette.card,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
-      ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) => Padding(
-          padding: EdgeInsets.fromLTRB(
-            16,
-            16,
-            16,
-            MediaQuery.of(ctx).viewInsets.bottom + 20,
-          ),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    const Text(
-                      'New Post',
-                      style:
-                          TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: widget.appState.palette.card,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+        ),
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setSheetState) => Padding(
+            padding: EdgeInsets.fromLTRB(
+              16,
+              16,
+              16,
+              MediaQuery.viewInsetsOf(ctx).bottom + 20,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Text(
+                        'New Post',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 18,
+                        ),
+                      ),
+                      const Spacer(),
+                      FilledButton(
+                        onPressed: () async {
+                          final sr = subCtrl.text.trim();
+                          final title = titleCtrl.text.trim();
+                          if (sr.isEmpty || title.isEmpty) return;
+                          try {
+                            await widget.appState.api.submitPost(
+                              subreddit: sr,
+                              title: title,
+                              kind: kind,
+                              text: kind == 'self' ? bodyCtrl.text.trim() : null,
+                              url: kind == 'link' ? bodyCtrl.text.trim() : null,
+                              config: widget.appState.spoofConfig,
+                              session: widget.appState.activeSession,
+                              onRefreshSession:
+                                  widget.appState.refreshActiveSession,
+                            );
+                            if (!ctx.mounted) return;
+                            Navigator.of(ctx).pop();
+                            if (!mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('Submitted to r/$sr')),
+                            );
+                            _loadInitial();
+                          } catch (e) {
+                            if (!mounted) return;
+                            ScaffoldMessenger.of(context)
+                                .showSnackBar(SnackBar(content: Text('$e')));
+                          }
+                        },
+                        child: const Text('Submit'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  IosSegmentedControl<String>(
+                    palette: widget.appState.palette,
+                    selected: kind,
+                    segments: const [
+                      (value: 'self', label: 'Text'),
+                      (value: 'link', label: 'Link'),
+                    ],
+                    onChanged: (next) => setSheetState(() => kind = next),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: subCtrl,
+                    decoration: const InputDecoration(
+                      prefixText: 'r/',
+                      labelText: 'Subreddit',
                     ),
-                    const Spacer(),
-                    FilledButton(
-                      onPressed: () async {
-                        final sr = subCtrl.text.trim();
-                        final title = titleCtrl.text.trim();
-                        if (sr.isEmpty || title.isEmpty) return;
-                        try {
-                          await widget.appState.api.submitPost(
-                            subreddit: sr,
-                            title: title,
-                            kind: kind,
-                            text: kind == 'self' ? bodyCtrl.text.trim() : null,
-                            url: kind == 'link' ? bodyCtrl.text.trim() : null,
-                            config: widget.appState.spoofConfig,
-                            session: widget.appState.activeSession,
-                            onRefreshSession:
-                                widget.appState.refreshActiveSession,
-                          );
-                          if (!ctx.mounted) return;
-                          Navigator.of(ctx).pop();
-                          if (!mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('Submitted to r/$sr')),
-                          );
-                          _loadInitial();
-                        } catch (e) {
-                          if (!mounted) return;
-                          ScaffoldMessenger.of(context)
-                              .showSnackBar(SnackBar(content: Text('$e')));
-                        }
-                      },
-                      child: const Text('Submit'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: titleCtrl,
+                    decoration: const InputDecoration(labelText: 'Title'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: bodyCtrl,
+                    maxLines: kind == 'self' ? 5 : 2,
+                    decoration: InputDecoration(
+                      labelText: kind == 'self' ? 'Body (Markdown)' : 'URL',
+                    ),
+                  ),
+                  if (kind == 'self') ...[
+                    const SizedBox(height: 8),
+                    MarkdownFormatToolbar(
+                      controller: bodyCtrl,
+                      palette: widget.appState.palette,
                     ),
                   ],
-                ),
-                const SizedBox(height: 12),
-                SegmentedButton<String>(
-                  segments: const [
-                    ButtonSegment(value: 'self', label: Text('Text')),
-                    ButtonSegment(value: 'link', label: Text('Link')),
-                  ],
-                  selected: {kind},
-                  onSelectionChanged: (s) =>
-                      setSheetState(() => kind = s.first),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: subCtrl,
-                  decoration: const InputDecoration(
-                    prefixText: 'r/',
-                    labelText: 'Subreddit',
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: titleCtrl,
-                  decoration: const InputDecoration(labelText: 'Title'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: bodyCtrl,
-                  maxLines: kind == 'self' ? 5 : 2,
-                  decoration: InputDecoration(
-                    labelText: kind == 'self' ? 'Body (Markdown)' : 'URL',
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
-      ),
-    );
+      );
+    } finally {
+      subCtrl.dispose();
+      titleCtrl.dispose();
+      bodyCtrl.dispose();
+    }
   }
 
   void _openFeedActionsMenu() {
@@ -875,18 +893,53 @@ class _FeedScreenState extends State<FeedScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final palette = widget.appState.palette;
-    final displayTitle = _subreddit == 'home'
-        ? 'Home'
-        : (_subreddit == 'popular' ? 'Popular' : 'r/$_subreddit');
-    final isSplitView = MediaQuery.sizeOf(context).width >= 760;
+    return ListenableBuilder(
+      listenable: widget.appState,
+      builder: (context, _) {
+        final palette = widget.appState.palette;
+        final displayTitle = _subreddit == 'home'
+            ? 'Home'
+            : (_subreddit == 'popular' ? 'Popular' : 'r/$_subreddit');
+        final isSplitView = MediaQuery.sizeOf(context).width >= 760;
 
-    return Scaffold(
+        return Scaffold(
       appBar: AppBar(
-        automaticallyImplyLeading: widget.showBackButton,
+        automaticallyImplyLeading: widget.showBackButton && widget.backButtonLabel == null,
         centerTitle: true,
+        leadingWidth: widget.showBackButton && widget.backButtonLabel != null ? 114 : null,
         leading: widget.showBackButton
-            ? null
+            ? (widget.backButtonLabel != null
+                ? InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => Navigator.of(context).maybePop(),
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.arrow_back_ios_new_rounded,
+                            size: 18,
+                            color: palette.accent,
+                          ),
+                          const SizedBox(width: 2),
+                          Flexible(
+                            child: Text(
+                              widget.backButtonLabel!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: palette.accent,
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : null)
             : IconButton(
                 tooltip: widget.appState.compactPosts
                     ? 'Switch to Large Cards'
@@ -953,7 +1006,7 @@ class _FeedScreenState extends State<FeedScreen> {
         actions: [
           IconButton(
             tooltip: 'Sort posts & time range',
-            icon: const Icon(Icons.sort_rounded),
+            icon: Icon(iconForRedditSort(_sort), size: 22),
             onPressed: _openSortPicker,
           ),
           IconButton(
@@ -1009,6 +1062,8 @@ class _FeedScreenState extends State<FeedScreen> {
               onRefresh: _loadInitial,
               child: _buildFeedList(palette, isSplitView: false),
             ),
+        );
+      },
     );
   }
 

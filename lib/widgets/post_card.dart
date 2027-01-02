@@ -100,7 +100,7 @@ class _PostCardState extends State<PostCard> {
       final idx = (galleryStartIndex ?? _galleryPage)
           .clamp(0, p.galleryItems.length - 1);
       final activeItem = p.galleryItems[idx];
-      Navigator.of(context).push(
+      Navigator.of(context, rootNavigator: true).push(
         MaterialPageRoute(
           builder: (_) => MediaViewerScreen(
             appState: widget.appState,
@@ -122,7 +122,7 @@ class _PostCardState extends State<PostCard> {
         (p.isGiphy && morphe.fastGiphyMp4Loading) ||
         (p.isDirectRedditGif && p.mp4PreviewUrl != null)) {
       InlineVideoCoordinator.releaseAll();
-      Navigator.of(context).push(
+      Navigator.of(context, rootNavigator: true).push(
         MaterialPageRoute(
           builder: (_) => MediaViewerScreen(
             appState: widget.appState,
@@ -138,7 +138,7 @@ class _PostCardState extends State<PostCard> {
     }
 
     if (p.isDirectImage && morphe.openRedditImageLinksInApp) {
-      Navigator.of(context).push(
+      Navigator.of(context, rootNavigator: true).push(
         MaterialPageRoute(
           builder: (_) => MediaViewerScreen(
             appState: widget.appState,
@@ -178,6 +178,9 @@ class _PostCardState extends State<PostCard> {
         _openAuthorProfile();
       case SwipeAction.share:
         Share.share('https://www.reddit.com${widget.post.permalink}');
+      case SwipeAction.reply:
+        widget.onTap();
+      case SwipeAction.collapse:
       case SwipeAction.none:
         break;
     }
@@ -296,84 +299,98 @@ class _PostCardState extends State<PostCard> {
   }) {
     final p = widget.post;
     final thumbCandidates = p.previewImageCandidates();
+    final thumbOnLeft = widget.appState.compactThumbnailOnLeft;
+
+    Widget? thumbWidget;
+    if (thumbCandidates.isNotEmpty) {
+      thumbWidget = GestureDetector(
+        onTap: shouldBlur
+            ? () => setState(() => _revealedBlur = true)
+            : _openMediaOrLink,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(10),
+          child: SizedBox(
+            width: 72,
+            height: 72,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _maybeBlur(
+                  shouldBlur: shouldBlur,
+                  sigma: shouldBlur ? 6 : 0,
+                  child: AthenaResilientImage(
+                    appState: widget.appState,
+                    candidateUrls: thumbCandidates,
+                    enableWaybackFallback: p.isRestoredFromArchive ||
+                        p.archiveStatusLabel != null ||
+                        p.isDirectImage,
+                    memCacheWidth: shouldBlur ? 64 : 220,
+                    memCacheHeight: shouldBlur ? 64 : 220,
+                    fit: BoxFit.cover,
+                    errorWidget: Container(
+                      color: palette.elevated,
+                      child: Icon(Icons.link_rounded,
+                          size: 20, color: palette.mutedText),
+                    ),
+                  ),
+                ),
+                if (p.isVideo || p.isRedgifs)
+                  const Center(
+                    child: Icon(
+                      Icons.play_circle_fill_rounded,
+                      color: Colors.white,
+                      size: 26,
+                    ),
+                  ),
+                if (p.isGallery)
+                  const Positioned(
+                    right: 4,
+                    bottom: 4,
+                    child: Icon(
+                      Icons.collections_rounded,
+                      color: Colors.white,
+                      size: 15,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final textColumn = Expanded(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _buildTitleText(palette, isRead),
+          if (p.flairText != null ||
+              p.over18 ||
+              p.spoiler ||
+              p.stickied ||
+              p.archiveStatusLabel != null) ...[
+            const SizedBox(height: 4),
+            _buildBadgesRow(palette),
+          ],
+          const SizedBox(height: 5),
+          _buildSubtleMetaLine(palette),
+          const SizedBox(height: 5),
+          _buildStatsRow(palette, upvoteColor, downvoteColor),
+        ],
+      ),
+    );
+
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildTitleText(palette, isRead),
-              if (p.flairText != null ||
-                  p.over18 ||
-                  p.spoiler ||
-                  p.stickied ||
-                  p.archiveStatusLabel != null) ...[
-                const SizedBox(height: 4),
-                _buildBadgesRow(palette),
-              ],
-              const SizedBox(height: 5),
-              _buildSubtleMetaLine(palette),
-              const SizedBox(height: 5),
-              _buildStatsRow(palette, upvoteColor, downvoteColor),
-            ],
-          ),
-        ),
-        if (thumbCandidates.isNotEmpty) ...[
+        if (thumbWidget != null && thumbOnLeft) ...[
+          thumbWidget,
           const SizedBox(width: 12),
-          GestureDetector(
-            onTap: shouldBlur
-                ? () => setState(() => _revealedBlur = true)
-                : _openMediaOrLink,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: SizedBox(
-                width: 72,
-                height: 72,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    _maybeBlur(
-                      shouldBlur: shouldBlur,
-                      sigma: 10,
-                      child: AthenaResilientImage(
-                        appState: widget.appState,
-                        candidateUrls: thumbCandidates,
-                        enableWaybackFallback: p.isRestoredFromArchive ||
-                            p.archiveStatusLabel != null ||
-                            p.isDirectImage,
-                        memCacheWidth: 220,
-                        fit: BoxFit.cover,
-                        errorWidget: Container(
-                          color: palette.elevated,
-                          child: Icon(Icons.link_rounded,
-                              size: 20, color: palette.mutedText),
-                        ),
-                      ),
-                    ),
-                    if (p.isVideo || p.isRedgifs)
-                      const Center(
-                        child: Icon(
-                          Icons.play_circle_fill_rounded,
-                          color: Colors.white,
-                          size: 26,
-                        ),
-                      ),
-                    if (p.isGallery)
-                      const Positioned(
-                        right: 4,
-                        bottom: 4,
-                        child: Icon(
-                          Icons.collections_rounded,
-                          color: Colors.white,
-                          size: 15,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-          ),
+        ],
+        textColumn,
+        if (thumbWidget != null && !thumbOnLeft) ...[
+          const SizedBox(width: 12),
+          thumbWidget,
         ],
       ],
     );

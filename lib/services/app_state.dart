@@ -22,6 +22,8 @@ enum SwipeAction {
   upvote('Upvote', Icons.arrow_upward_rounded, Color(0xFFFF6B35)),
   downvote('Downvote', Icons.arrow_downward_rounded, Color(0xFF7C8BFF)),
   save('Save', Icons.bookmark_rounded, Color(0xFF34C759)),
+  reply('Reply', Icons.reply_rounded, Color(0xFF0A84FF)),
+  collapse('Collapse', Icons.unfold_less_rounded, Color(0xFFBF5AF2)),
   hide('Hide', Icons.visibility_off_rounded, Color(0xFFFF5A5F)),
   profile('View Author', Icons.person_rounded, Color(0xFF5AC8FA)),
   share('Share', Icons.share_rounded, Color(0xFFF2B649)),
@@ -64,10 +66,13 @@ class AppState extends ChangeNotifier {
   static const String _keyMorphe = 'athena_morphe_tweaks';
   static const String _keyThemeId = 'athena_theme_id';
   static const String _keyCustomAccent = 'athena_custom_accent_hex';
-  static const String _keyLiquidGlassNav = 'athena_liquid_glass_nav';
+  static const String _keyLiquidGlassNav = 'athena_liquid_glass_nav_v2';
   static const String _keyAutoHideBottomBar = 'athena_auto_hide_bottom_bar_v2';
   static const String _keyInlineVideoAutoplay = 'athena_inline_video_autoplay';
   static const String _keyCompactMode = 'athena_compact_mode';
+  static const String _keyCompactThumbOnLeft = 'athena_compact_thumb_on_left';
+  static const String _keyShowUpvotePct = 'athena_show_upvote_pct';
+  static const String _keyCommentThreadTheme = 'athena_comment_thread_theme';
   static const String _keyBoldTitles = 'athena_bold_titles';
   static const String _keyBlurNsfw = 'athena_blur_nsfw';
   static const String _keyBlurSpoilers = 'athena_blur_spoilers';
@@ -137,12 +142,15 @@ class AppState extends ChangeNotifier {
   List<DiscoveredApiEndpoint> _customApiDiscoveredEndpoints = [];
 
   MorpheTweaksSettings _morphe = const MorpheTweaksSettings();
-  String _themeId = 'athena_midnight';
+  String _themeId = 'pure_black';
   String? _customAccentHex;
-  bool _liquidGlassNav = true;
+  bool _liquidGlassNav = false;
   bool _autoHideBottomBar = false;
   InlineVideoAutoplay _inlineVideoAutoplay = InlineVideoAutoplay.wifiOnly;
   bool _compactPosts = false;
+  bool _compactThumbnailOnLeft = true;
+  bool _showUpvotePercentage = true;
+  String _commentThreadThemeId = 'rainbow';
   bool _boldPostTitles = true;
   bool _blurNsfw = true;
   bool _blurSpoilers = true;
@@ -240,8 +248,11 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  bool _disposed = false;
+
   @override
   void dispose() {
+    _disposed = true;
     _readPersistTimer?.cancel();
     httpClient.close();
     shellRevision.dispose();
@@ -277,6 +288,11 @@ class AppState extends ChangeNotifier {
   bool get autoHideBottomBar => _autoHideBottomBar;
   InlineVideoAutoplay get inlineVideoAutoplay => _inlineVideoAutoplay;
   bool get compactPosts => _compactPosts;
+  bool get compactThumbnailOnLeft => _compactThumbnailOnLeft;
+  bool get showUpvotePercentage => _showUpvotePercentage;
+  String get commentThreadThemeId => _commentThreadThemeId;
+  List<Color> get threadDepthColors =>
+      resolveThreadDepthColors(_commentThreadThemeId);
   bool get boldPostTitles => _boldPostTitles;
   bool get blurNsfw => _blurNsfw;
   bool get blurSpoilers => _blurSpoilers;
@@ -362,12 +378,16 @@ class AppState extends ChangeNotifier {
     }
     _customAccentHex = _prefs!.getString(_keyCustomAccent);
     _cachedPalette = _computePalette();
-    _liquidGlassNav = _prefs!.getBool(_keyLiquidGlassNav) ?? true;
+    _liquidGlassNav = _prefs!.getBool(_keyLiquidGlassNav) ?? false;
     _autoHideBottomBar = _prefs!.getBool(_keyAutoHideBottomBar) ?? false;
     _inlineVideoAutoplay = InlineVideoAutoplay.fromName(
       _prefs!.getString(_keyInlineVideoAutoplay),
     );
     _compactPosts = _prefs!.getBool(_keyCompactMode) ?? false;
+    _compactThumbnailOnLeft = _prefs!.getBool(_keyCompactThumbOnLeft) ?? true;
+    _showUpvotePercentage = _prefs!.getBool(_keyShowUpvotePct) ?? true;
+    _commentThreadThemeId =
+        _prefs!.getString(_keyCommentThreadTheme) ?? 'rainbow';
     _boldPostTitles = _prefs!.getBool(_keyBoldTitles) ?? true;
     _blurNsfw = _prefs!.getBool(_keyBlurNsfw) ?? true;
     _blurSpoilers = _prefs!.getBool(_keyBlurSpoilers) ?? true;
@@ -566,6 +586,7 @@ class AppState extends ChangeNotifier {
   Future<void> switchAccount(String username) async {
     _activeUsername = username;
     await _prefs?.setString(_keyActiveUser, username);
+    _bumpShell();
     notifyListeners();
   }
 
@@ -634,6 +655,11 @@ class AppState extends ChangeNotifier {
         session: current,
       );
       _lastRefreshFailure = null;
+      // Guard against sign-out having removed this account while refresh was in flight
+      final stillPresent = _sessions.any(
+        (s) => s.username.toLowerCase() == current.username.toLowerCase(),
+      );
+      if (!stillPresent) return null;
       _sessions.removeWhere(
         (s) => s.username.toLowerCase() == refreshed.username.toLowerCase(),
       );
@@ -833,6 +859,24 @@ class AppState extends ChangeNotifier {
   Future<void> setCompactPosts(bool value) async {
     _compactPosts = value;
     await _prefs?.setBool(_keyCompactMode, value);
+    notifyListeners();
+  }
+
+  Future<void> setCompactThumbnailOnLeft(bool value) async {
+    _compactThumbnailOnLeft = value;
+    await _prefs?.setBool(_keyCompactThumbOnLeft, value);
+    notifyListeners();
+  }
+
+  Future<void> setShowUpvotePercentage(bool value) async {
+    _showUpvotePercentage = value;
+    await _prefs?.setBool(_keyShowUpvotePct, value);
+    notifyListeners();
+  }
+
+  Future<void> setCommentThreadTheme(String themeId) async {
+    _commentThreadThemeId = themeId;
+    await _prefs?.setString(_keyCommentThreadTheme, themeId);
     notifyListeners();
   }
 
@@ -1200,11 +1244,13 @@ class AppState extends ChangeNotifier {
     }
     // Defer notification to post-frame via crashLogRevision so FlutterError.onError
     // during build/layout can NEVER trigger a re-entrant setState/notifyListeners loop!
-    if (_initialized && !_crashNotifyScheduled) {
+    if (_initialized && !_crashNotifyScheduled && !_disposed) {
       _crashNotifyScheduled = true;
       SchedulerBinding.instance.addPostFrameCallback((_) {
         _crashNotifyScheduled = false;
-        crashLogRevision.value++;
+        if (!_disposed) {
+          crashLogRevision.value++;
+        }
       });
     }
   }

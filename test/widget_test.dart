@@ -1,6 +1,7 @@
 import 'package:athena/models/morphe_settings.dart';
 import 'package:athena/models/reddit_models.dart';
 import 'package:athena/models/spoof_client_config.dart';
+import 'package:athena/screens/home_shell.dart';
 import 'package:athena/screens/morphe_tweaks_screen.dart';
 import 'package:athena/screens/settings_screen.dart';
 import 'package:athena/screens/spoof_client_setup_screen.dart';
@@ -15,6 +16,7 @@ import 'package:athena/services/reddit_auth_service.dart';
 import 'package:athena/services/ublock_engine.dart';
 import 'package:athena/theme/athena_themes.dart';
 import 'package:athena/widgets/athena_resilient_image.dart';
+import 'package:athena/widgets/ios_grouped_section.dart';
 import 'package:athena/widgets/reddit_markdown_view.dart';
 import 'package:athena/widgets/sort_sheet.dart';
 import 'package:flutter/material.dart';
@@ -1000,6 +1002,33 @@ paths:
       final firstSize = tester.getSize(find.byType(AthenaResilientImage).first);
       expect(firstSize.width, greaterThan(50));
       expect(firstSize.height, greaterThan(50));
+    });
+
+    testWidgets('Athena 2.0 HomeShell renders classic 5-tab layout (Posts, Inbox, Account, Search, Settings)', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final appState = AppState();
+      await appState.init();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: appState.palette.toThemeData(),
+          home: HomeShell(appState: appState),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('Posts'), findsOneWidget);
+      expect(find.text('Inbox'), findsOneWidget);
+      expect(find.text('Account'), findsOneWidget);
+      expect(find.text('Search'), findsOneWidget);
+      expect(find.text('Settings'), findsOneWidget);
+      // Posts tab starts on Home with `< Subreddits` iOS back button
+      expect(find.text('Subreddits'), findsOneWidget);
+      expect(appState.liquidGlassNav, isFalse);
+      expect(appState.compactThumbnailOnLeft, isTrue);
+      expect(resolveThreadDepthColors('ocean').length, 6);
+      expect(iconForRedditSort('top'), Icons.emoji_events_rounded);
+      expect(iconForRedditSort('hot'), Icons.local_fire_department_rounded);
     });
   });
 }

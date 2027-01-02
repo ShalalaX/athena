@@ -88,10 +88,21 @@ class InlineVideoCoordinator {
   }
 
   /// Releases any playing inline video immediately (e.g. when opening the
-  /// fullscreen MediaViewerScreen or InAppBrowserScreen).
+  /// fullscreen MediaViewerScreen, PostDetailScreen, or InAppBrowserScreen).
   static void releaseAll() {
+    for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
+      state._cancelTimers();
+    }
     _active?._releaseDecoder();
     _active = null;
+  }
+
+  /// Called when a nested Navigator pops back to the feed route.
+  static void notifyRouteReturned() {
+    if (!canStartPlayback) return;
+    for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
+      state._scheduleVisibilityCheck(delayMs: 220);
+    }
   }
 
   /// Called by scroll settle notifications to re-evaluate visible videos
@@ -211,12 +222,19 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
     }
   }
 
+  bool _isRouteCurrent() => ModalRoute.of(context)?.isCurrent ?? true;
+
   void _scheduleVisibilityCheck({int delayMs = 260}) {
     _cancelTimers();
-    if (!InlineVideoCoordinator.canStartPlayback) return;
+    if (!mounted || !InlineVideoCoordinator.canStartPlayback) return;
+    if (!_isRouteCurrent()) return;
     if (widget.appState.inlineVideoAutoplay == InlineVideoAutoplay.off) return;
     _debounceTimer = Timer(Duration(milliseconds: delayMs), () {
-      if (!mounted || !InlineVideoCoordinator.canStartPlayback) return;
+      if (!mounted ||
+          !InlineVideoCoordinator.canStartPlayback ||
+          !_isRouteCurrent()) {
+        return;
+      }
       if (_isOnScreen()) {
         _maybeStartInlineVideo();
       }
@@ -224,7 +242,7 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
   }
 
   bool _isOnScreen() {
-    if (!mounted) return false;
+    if (!mounted || !_isRouteCurrent()) return false;
     final renderObj = context.findRenderObject();
     if (renderObj is! RenderBox || !renderObj.hasSize || !renderObj.attached) {
       return false;
@@ -272,21 +290,26 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
 
   Future<void> _maybeStartInlineVideo() async {
     if (_initialized || _starting || !mounted) return;
-    if (!InlineVideoCoordinator.canStartPlayback) return;
+    if (!InlineVideoCoordinator.canStartPlayback || !_isRouteCurrent()) return;
     final mode = widget.appState.inlineVideoAutoplay;
     if (mode == InlineVideoAutoplay.off) return;
+
+    // Claim `_starting` BEFORE awaiting Wi-Fi check so overlapping triggers
+    // can never spin up two concurrent VideoPlayerControllers.
+    final epoch = ++_initEpoch;
+    _starting = true;
 
     final allowed =
         mode == InlineVideoAutoplay.always || await _checkWifiCached();
     if (!allowed ||
         !mounted ||
+        epoch != _initEpoch ||
         !InlineVideoCoordinator.canStartPlayback ||
         !_isOnScreen()) {
+      _starting = false;
       return;
     }
 
-    final epoch = ++_initEpoch;
-    _starting = true;
     setState(() => _autoplayAllowed = true);
     InlineVideoCoordinator._claim(this);
 
@@ -301,7 +324,6 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
       );
       _controller = ctrl;
       await ctrl.initialize();
-      // Guard against release, unmount, or backgrounding during initialize()
       if (!mounted ||
           epoch != _initEpoch ||
           _controller != ctrl ||
@@ -309,6 +331,8 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
           !_isOnScreen()) {
         if (_controller == ctrl) {
           _releaseDecoder(notifyUi: mounted);
+        } else {
+          unawaited(ctrl.dispose().catchError((_) {}));
         }
         return;
       }
@@ -318,6 +342,8 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
       if (!mounted || epoch != _initEpoch || _controller != ctrl) {
         if (_controller == ctrl) {
           _releaseDecoder(notifyUi: mounted);
+        } else {
+          unawaited(ctrl.dispose().catchError((_) {}));
         }
         return;
       }
@@ -328,8 +354,11 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
     } catch (_) {
       if (_controller == ctrl) {
         _releaseDecoder();
-      } else if (ctrl != null) {
-        unawaited(ctrl.dispose().catchError((_) {}));
+      } else {
+        _starting = false;
+        if (ctrl != null) {
+          unawaited(ctrl.dispose().catchError((_) {}));
+        }
       }
     }
   }

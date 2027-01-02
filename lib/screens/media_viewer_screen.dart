@@ -57,6 +57,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen>
   bool _muted = false;
   bool _shouldUseVideo = false;
   bool _fellBackToImage = false;
+  bool _isBackgrounded = false;
+  Timer? _resumeTimer;
   Duration _savedPosition = Duration.zero;
   int _videoInitEpoch = 0;
 
@@ -85,19 +87,25 @@ class _MediaViewerScreenState extends State<MediaViewerScreen>
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused) {
-      // Save position and tear down MediaCodec surface before Android destroys it
+      _isBackgrounded = true;
+      _resumeTimer?.cancel();
+      _resumeTimer = null;
       final ctrl = _videoController;
-      if (ctrl != null) {
-        if (ctrl.value.isInitialized) {
-          _savedPosition = ctrl.value.position;
-        }
-        _disposeVideoController();
-        if (mounted) setState(() {});
+      if (ctrl != null && ctrl.value.isInitialized) {
+        _savedPosition = ctrl.value.position;
       }
+      _disposeVideoController();
+      _videoLoading = false;
+      if (mounted) setState(() {});
     } else if (state == AppLifecycleState.resumed) {
+      _isBackgrounded = false;
+      _resumeTimer?.cancel();
       if (_videoController == null && !_videoLoading && _videoError == null) {
-        Future.delayed(const Duration(milliseconds: 220), () {
-          if (mounted && _videoController == null && !_videoLoading) {
+        _resumeTimer = Timer(const Duration(milliseconds: 220), () {
+          if (mounted &&
+              !_isBackgrounded &&
+              _videoController == null &&
+              !_videoLoading) {
             _initVideo(seekTo: _savedPosition);
           }
         });
@@ -118,6 +126,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _resumeTimer?.cancel();
     _dragOffsetY.dispose();
     _pageController.dispose();
     _disposeVideoController();
@@ -291,8 +300,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen>
 
   @override
   Widget build(BuildContext context) {
-    final isVideoMode = !_fellBackToImage &&
-        (_videoController != null || _videoLoading || _videoError != null);
+    final isVideoMode = _shouldUseVideo && !_fellBackToImage;
     final mediaBody = isVideoMode
         ? _buildVideoBody()
         : widget.galleryItems.isNotEmpty

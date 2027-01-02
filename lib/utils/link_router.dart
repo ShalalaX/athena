@@ -123,7 +123,7 @@ Future<void> openAthenaLink({
             pathLower.endsWith('.webp') ||
             pathLower.endsWith('.gif')) &&
         context.mounted) {
-      await Navigator.of(context).push(
+      await Navigator.of(context, rootNavigator: true).push(
         MaterialPageRoute(
           builder: (_) => MediaViewerScreen(
             appState: appState,
@@ -146,7 +146,7 @@ Future<void> openAthenaLink({
 
     // 5. Default: Athena In-App Browser with uBlock Shield (configurable!)
     if (!forceExternal && appState.useInAppBrowser && context.mounted) {
-      await Navigator.of(context).push(
+      await Navigator.of(context, rootNavigator: true).push(
         MaterialPageRoute(
           builder: (_) => InAppBrowserScreen(
             appState: appState,

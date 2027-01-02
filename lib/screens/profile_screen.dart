@@ -3,20 +3,23 @@ import 'package:flutter/material.dart';
 
 import '../models/reddit_models.dart';
 import '../services/app_state.dart';
+import '../widgets/athena_shimmer.dart';
 import '../widgets/comment_tile.dart';
+import '../widgets/ios_grouped_section.dart';
 import '../widgets/post_card.dart';
 import 'feed_screen.dart';
 import 'media_viewer_screen.dart';
-import 'morphe_tweaks_screen.dart';
 import 'post_detail_screen.dart';
-import 'settings_screen.dart';
 import 'spoof_client_setup_screen.dart';
 import 'user_profile_screen.dart';
 
-/// Logged-in User Profile screen featuring Boost for Reddit's full profile
-/// sections (Posts, Comments, Saved, Upvoted, Downvoted, Hidden, Recently Read)
-/// plus direct access to Arctic Shift / PullPush Hidden & Removed recovery,
-/// while honoring Morphe's `Remove obsolete profile tabs` (Gilded / Friends).
+/// iOS-style Account Overview screen (Tab 3):
+/// - Top-left `Accounts` switcher button + centered username header
+/// - Clean profile card with clickable avatar & karma summary
+/// - Inset grouped navigation rows (Posts, Comments, Saved, Upvoted, Downvoted,
+///   Hidden, Recently Read) that load each section **lazily on demand** instead
+///   of firing 6 concurrent API requests on tab open!
+/// - Quick links to Native Removed/Hidden Scanner & Wayback Machine archives.
 class ProfileScreen extends StatefulWidget {
   final AppState appState;
 
@@ -27,81 +30,22 @@ class ProfileScreen extends StatefulWidget {
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
-  List<RedditPost> _submitted = [];
-  List<RedditPost> _saved = [];
-  List<RedditPost> _upvoted = [];
-  List<RedditPost> _downvoted = [];
-  List<RedditPost> _hidden = [];
-  List<RedditComment> _comments = [];
-  bool _loading = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadProfile();
+  String _formatNumber(int n) {
+    if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1)}M';
+    if (n >= 1000) return '${(n / 1000).toStringAsFixed(1)}k';
+    return '$n';
   }
 
-  Future<void> _loadProfile() async {
-    final session = widget.appState.activeSession;
-    if (session == null) return;
-    setState(() => _loading = true);
-    try {
-      final results = await Future.wait([
-        widget.appState.api.fetchUserPosts(
-          username: session.username,
-          section: 'submitted',
-          config: widget.appState.spoofConfig,
-          session: session,
-          onRefreshSession: widget.appState.refreshActiveSession,
+  void _openSection(String title, _AccountSectionKind kind) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => _AccountSectionDetailScreen(
+          appState: widget.appState,
+          title: title,
+          kind: kind,
         ),
-        widget.appState.api.fetchUserPosts(
-          username: session.username,
-          section: 'saved',
-          config: widget.appState.spoofConfig,
-          session: session,
-          onRefreshSession: widget.appState.refreshActiveSession,
-        ),
-        widget.appState.api.fetchUserPosts(
-          username: session.username,
-          section: 'upvoted',
-          config: widget.appState.spoofConfig,
-          session: session,
-          onRefreshSession: widget.appState.refreshActiveSession,
-        ),
-        widget.appState.api.fetchUserPosts(
-          username: session.username,
-          section: 'downvoted',
-          config: widget.appState.spoofConfig,
-          session: session,
-          onRefreshSession: widget.appState.refreshActiveSession,
-        ),
-        widget.appState.api.fetchUserPosts(
-          username: session.username,
-          section: 'hidden',
-          config: widget.appState.spoofConfig,
-          session: session,
-          onRefreshSession: widget.appState.refreshActiveSession,
-        ),
-        widget.appState.api.fetchUserComments(
-          username: session.username,
-          config: widget.appState.spoofConfig,
-          session: session,
-          onRefreshSession: widget.appState.refreshActiveSession,
-        ),
-      ]);
-      if (!mounted) return;
-      setState(() {
-        _submitted = results[0] as List<RedditPost>;
-        _saved = results[1] as List<RedditPost>;
-        _upvoted = results[2] as List<RedditPost>;
-        _downvoted = results[3] as List<RedditPost>;
-        _hidden = results[4] as List<RedditPost>;
-        _comments = results[5] as List<RedditComment>;
-        _loading = false;
-      });
-    } catch (_) {
-      if (mounted) setState(() => _loading = false);
-    }
+      ),
+    );
   }
 
   @override
@@ -113,232 +57,376 @@ class _ProfileScreenState extends State<ProfileScreen> {
         final palette = state.palette;
         final session = state.activeSession;
         final hideObsolete = state.morphe.removeObsoleteProfileTabs;
-
-        final tabs = <Tab>[
-          const Tab(text: 'Posts'),
-          const Tab(text: 'Comments'),
-          const Tab(text: 'Saved'),
-          const Tab(text: 'Upvoted'),
-          const Tab(text: 'Downvoted'),
-          const Tab(text: 'Hidden'),
-          const Tab(text: 'Recent'),
-          if (!hideObsolete) ...[
-            const Tab(text: 'Gilded'),
-            const Tab(text: 'Friends'),
-          ],
-        ];
-
         final hasIconUrl =
             session?.iconUrl != null && session!.iconUrl!.startsWith('http');
 
-        return DefaultTabController(
-          key: ValueKey('profile_tabs_${tabs.length}'),
-          length: tabs.length,
-          child: Scaffold(
-            body: NestedScrollView(
-              headerSliverBuilder: (context, innerBoxIsScrolled) => [
-                SliverAppBar(
-                  pinned: true,
-                  title: Text(
-                    session != null ? 'u/${session.username}' : 'Profile',
+        return Scaffold(
+          appBar: AppBar(
+            centerTitle: true,
+            leadingWidth: 96,
+            leading: TextButton(
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => SpoofClientSetupScreen(
+                    appState: state,
+                    isStandaloneSettings: true,
                   ),
-                  actions: [
-                    if (session != null)
-                      IconButton(
-                        tooltip: 'Check Removed / Hidden (Arctic Shift)',
-                        icon: const Icon(Icons.restore_page_outlined),
-                        onPressed: () => Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (_) => UserProfileScreen(
-                              appState: state,
-                              username: session.username,
-                            ),
-                          ),
-                        ),
-                      ),
-                    IconButton(
-                      tooltip: 'Morphe Tweaks',
-                      icon: const Icon(Icons.extension_rounded),
-                      onPressed: () => Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => MorpheTweaksScreen(appState: state),
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Settings',
-                      icon: const Icon(Icons.settings_outlined),
-                      onPressed: () => Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => SettingsScreen(appState: state),
-                        ),
-                      ),
-                    ),
-                  ],
                 ),
-                // Collapsible profile summary header
-                SliverToBoxAdapter(
-                  child: Container(
+              ),
+              child: Text(
+                'Accounts',
+                style: TextStyle(
+                  color: palette.accent,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            title: Text(session != null ? session.username : 'Account'),
+          ),
+          body: ListView(
+            padding: EdgeInsets.only(
+              top: 12,
+              bottom: state.liquidGlassNav ? 104 : 32,
+            ),
+            children: [
+              // Account Overview Card
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
                     color: palette.card,
-                    padding: const EdgeInsets.all(16),
-                    child: Row(
-                      children: [
-                        GestureDetector(
-                          onTap: hasIconUrl
-                              ? () => Navigator.of(context).push(
-                                    MaterialPageRoute(
-                                      builder: (_) => MediaViewerScreen(
-                                        appState: state,
-                                        mediaUrl: session.iconUrl!,
-                                        title: 'u/${session.username}',
-                                      ),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: palette.separator.withValues(alpha: 0.5),
+                      width: 0.5,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      GestureDetector(
+                        onTap: hasIconUrl
+                            ? () => Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) => MediaViewerScreen(
+                                      appState: state,
+                                      mediaUrl: session.iconUrl!,
+                                      title: 'u/${session.username}',
                                     ),
-                                  )
-                              : null,
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(26),
-                            child: hasIconUrl
-                                ? CachedNetworkImage(
-                                    imageUrl: session.iconUrl!,
-                                    width: 52,
-                                    height: 52,
-                                    memCacheWidth: 140,
-                                    fit: BoxFit.cover,
-                                  )
-                                : Image.asset(
-                                    'assets/icon/athena_icon.png',
-                                    width: 52,
-                                    height: 52,
-                                    fit: BoxFit.cover,
                                   ),
-                          ),
-                        ),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                session != null
-                                    ? 'u/${session.username}'
-                                    : 'Not signed in',
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 16,
+                                )
+                            : null,
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(28),
+                          child: hasIconUrl
+                              ? CachedNetworkImage(
+                                  imageUrl: session.iconUrl!,
+                                  width: 56,
+                                  height: 56,
+                                  memCacheWidth: 140,
+                                  memCacheHeight: 140,
+                                  fadeOutDuration: Duration.zero,
+                                  fit: BoxFit.cover,
+                                )
+                              : Image.asset(
+                                  'assets/icon/athena_icon.png',
+                                  width: 56,
+                                  height: 56,
+                                  filterQuality: FilterQuality.none,
+                                  fit: BoxFit.cover,
                                 ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                session != null
-                                    ? '${session.totalKarma} karma • Spoof Client active'
-                                    : 'Configure Spoof Client to connect your account',
-                                style: TextStyle(
-                                  color: palette.mutedText,
-                                  fontSize: 12.5,
-                                ),
-                              ),
-                            ],
-                          ),
                         ),
-                        FilledButton.tonal(
-                          onPressed: () => Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => SpoofClientSetupScreen(
-                                appState: state,
-                                isStandaloneSettings: true,
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              session != null
+                                  ? 'u/${session.username}'
+                                  : 'Browsing Anonymously',
+                              style: TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w700,
+                                color: palette.text,
                               ),
                             ),
-                          ),
-                          child: Text(session != null ? 'Client' : 'Sign in'),
+                            const SizedBox(height: 3),
+                            Text(
+                              session != null
+                                  ? '${_formatNumber(session.totalKarma)} Karma • Spoof Client OAuth'
+                                  : 'Sign in with Spoof Client to sync posts, saved & inbox',
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: palette.mutedText,
+                              ),
+                            ),
+                          ],
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
-                SliverPersistentHeader(
-                  pinned: true,
-                  delegate: _PinnedMyProfileTabBarDelegate(
-                    color: palette.bar,
-                    dividerColor: palette.separator,
-                    tabBar: TabBar(
-                      isScrollable: true,
-                      tabAlignment: TabAlignment.start,
-                      tabs: tabs,
-                      indicatorColor: palette.accent,
-                      labelColor: palette.accent,
-                      unselectedLabelColor: palette.mutedText,
+              ),
+
+              if (session == null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                  child: FilledButton.icon(
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => SpoofClientSetupScreen(
+                          appState: state,
+                          isStandaloneSettings: true,
+                        ),
+                      ),
                     ),
+                    icon: const Icon(Icons.vpn_key_rounded),
+                    label: const Text('Sign In with Spoof Client'),
                   ),
                 ),
-              ],
-              body: TabBarView(
+
+              // Main Profile Navigation Rows (lazy-loaded on tap!)
+              IosGroupedSection(
+                palette: palette,
+                header: 'Profile',
                 children: [
-                  _buildPostsList(
-                    _submitted,
-                    'No submitted posts yet',
-                    (next) => _submitted = next,
+                  IosSettingsRow(
+                    palette: palette,
+                    icon: Icons.article_rounded,
+                    iconColor: const Color(0xFF0A84FF),
+                    title: 'Posts',
+                    onTap: session != null
+                        ? () => _openSection('Posts', _AccountSectionKind.submitted)
+                        : null,
+                    trailingText: session == null ? 'Sign in' : null,
                   ),
-                  _buildCommentsList(),
-                  _buildPostsList(
-                    _saved,
-                    'No saved posts yet',
-                    (next) => _saved = next,
+                  IosSettingsRow(
+                    palette: palette,
+                    icon: Icons.chat_bubble_rounded,
+                    iconColor: const Color(0xFF30D158),
+                    title: 'Comments',
+                    onTap: session != null
+                        ? () => _openSection('Comments', _AccountSectionKind.comments)
+                        : null,
+                    trailingText: session == null ? 'Sign in' : null,
                   ),
-                  _buildPostsList(
-                    _upvoted,
-                    'No upvoted posts yet',
-                    (next) => _upvoted = next,
+                  IosSettingsRow(
+                    palette: palette,
+                    icon: Icons.bookmark_rounded,
+                    iconColor: const Color(0xFF34C759),
+                    title: 'Saved',
+                    onTap: session != null
+                        ? () => _openSection('Saved', _AccountSectionKind.saved)
+                        : null,
+                    trailingText: session == null ? 'Sign in' : null,
                   ),
-                  _buildPostsList(
-                    _downvoted,
-                    'No downvoted posts yet',
-                    (next) => _downvoted = next,
+                  IosSettingsRow(
+                    palette: palette,
+                    icon: Icons.arrow_upward_rounded,
+                    iconColor: const Color(0xFFFF6B35),
+                    title: 'Upvoted',
+                    onTap: session != null
+                        ? () => _openSection('Upvoted', _AccountSectionKind.upvoted)
+                        : null,
+                    trailingText: session == null ? 'Sign in' : null,
                   ),
-                  _buildPostsList(
-                    _hidden,
-                    'No hidden posts yet',
-                    (next) => _hidden = next,
+                  IosSettingsRow(
+                    palette: palette,
+                    icon: Icons.arrow_downward_rounded,
+                    iconColor: const Color(0xFF5E5CE6),
+                    title: 'Downvoted',
+                    onTap: session != null
+                        ? () => _openSection('Downvoted', _AccountSectionKind.downvoted)
+                        : null,
+                    trailingText: session == null ? 'Sign in' : null,
                   ),
-                  _buildRecentlyReadList(palette),
+                  IosSettingsRow(
+                    palette: palette,
+                    icon: Icons.visibility_off_rounded,
+                    iconColor: const Color(0xFF8E8E93),
+                    title: 'Hidden',
+                    onTap: session != null
+                        ? () => _openSection('Hidden', _AccountSectionKind.hidden)
+                        : null,
+                    trailingText: session == null ? 'Sign in' : null,
+                  ),
+                  IosSettingsRow(
+                    palette: palette,
+                    icon: Icons.history_rounded,
+                    iconColor: const Color(0xFFFF9F0A),
+                    title: 'Recently Read',
+                    trailingText: state.recentlyReadPosts.isNotEmpty
+                        ? '${state.recentlyReadPosts.length}'
+                        : null,
+                    onTap: () =>
+                        _openSection('Recently Read', _AccountSectionKind.recent),
+                  ),
                   if (!hideObsolete) ...[
-                    Center(
-                      child: Text(
-                        'Legacy Gilded tab (hide in Morphe Tweaks)',
-                        style: TextStyle(color: palette.mutedText),
-                      ),
+                    IosSettingsRow(
+                      palette: palette,
+                      icon: Icons.workspace_premium_rounded,
+                      iconColor: const Color(0xFFFFD60A),
+                      title: 'Gilded',
+                      trailingText: 'Legacy',
+                      showChevron: false,
                     ),
-                    Center(
-                      child: Text(
-                        'Legacy Friends tab (hide in Morphe Tweaks)',
-                        style: TextStyle(color: palette.mutedText),
-                      ),
+                    IosSettingsRow(
+                      palette: palette,
+                      icon: Icons.people_rounded,
+                      iconColor: const Color(0xFF5AC8FA),
+                      title: 'Friends',
+                      trailingText: 'Legacy',
+                      showChevron: false,
                     ),
                   ],
                 ],
               ),
-            ),
+
+              if (session != null)
+                IosGroupedSection(
+                  palette: palette,
+                  header: 'Archives & Profile Tools',
+                  children: [
+                    IosSettingsRow(
+                      palette: palette,
+                      icon: Icons.person_search_rounded,
+                      iconColor: const Color(0xFF64D2FF),
+                      title: 'View Full Public Profile',
+                      subtitle: 'Media grid, links, removed scanner & Wayback',
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => UserProfileScreen(
+                            appState: state,
+                            username: session.username,
+                          ),
+                        ),
+                      ),
+                    ),
+                    IosSettingsRow(
+                      palette: palette,
+                      icon: Icons.restore_page_rounded,
+                      iconColor: const Color(0xFFBF5AF2),
+                      title: 'Removed & Hidden Check',
+                      subtitle: 'Arctic Shift + Reddit OAuth /api/info hydration',
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => UserProfileScreen(
+                            appState: state,
+                            username: session.username,
+                            initialTabIndex: UserProfileScreen.kTabRemoved,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+            ],
           ),
         );
       },
     );
   }
+}
 
-  Future<void> _votePostInList(
-    List<RedditPost> posts,
-    int index,
-    int dir,
-    void Function(List<RedditPost>) updateList,
-  ) async {
-    final p = posts[index];
+enum _AccountSectionKind {
+  submitted,
+  comments,
+  saved,
+  upvoted,
+  downvoted,
+  hidden,
+  recent,
+}
+
+class _AccountSectionDetailScreen extends StatefulWidget {
+  final AppState appState;
+  final String title;
+  final _AccountSectionKind kind;
+
+  const _AccountSectionDetailScreen({
+    required this.appState,
+    required this.title,
+    required this.kind,
+  });
+
+  @override
+  State<_AccountSectionDetailScreen> createState() =>
+      _AccountSectionDetailScreenState();
+}
+
+class _AccountSectionDetailScreenState
+    extends State<_AccountSectionDetailScreen> {
+  List<RedditPost> _posts = [];
+  List<RedditComment> _comments = [];
+  bool _loading = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.kind != _AccountSectionKind.recent) {
+      _load();
+    }
+  }
+
+  Future<void> _load() async {
+    final session = widget.appState.activeSession;
+    if (session == null) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      if (widget.kind == _AccountSectionKind.comments) {
+        final list = await widget.appState.api.fetchUserComments(
+          username: session.username,
+          config: widget.appState.spoofConfig,
+          session: session,
+          onRefreshSession: widget.appState.refreshActiveSession,
+        );
+        if (!mounted) return;
+        setState(() {
+          _comments = list;
+          _loading = false;
+        });
+      } else {
+        final list = await widget.appState.api.fetchUserPosts(
+          username: session.username,
+          section: widget.kind.name,
+          config: widget.appState.spoofConfig,
+          session: session,
+          onRefreshSession: widget.appState.refreshActiveSession,
+        );
+        if (!mounted) return;
+        setState(() {
+          _posts = list;
+          _loading = false;
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = '$e';
+      });
+    }
+  }
+
+  Future<void> _votePost(int index, int dir) async {
+    final p = _posts[index];
     final current = p.likes == true ? 1 : (p.likes == false ? -1 : 0);
     final next = current == dir ? 0 : dir;
-    final updated = List<RedditPost>.from(posts)
-      ..[index] = p.copyWith(
-        likes: next == 1 ? true : (next == -1 ? false : null),
-        clearLikes: next == 0,
-        score: p.score + (next - current),
-      );
-    setState(() => updateList(updated));
+    setState(() {
+      _posts = List<RedditPost>.from(_posts)
+        ..[index] = p.copyWith(
+          likes: next == 1 ? true : (next == -1 ? false : null),
+          clearLikes: next == 0,
+          score: p.score + (next - current),
+        );
+    });
     try {
       await widget.appState.api.vote(
         fullname: p.fullname,
@@ -348,23 +436,21 @@ class _ProfileScreenState extends State<ProfileScreen> {
         onRefreshSession: widget.appState.refreshActiveSession,
       );
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('$e')));
-      }
+      if (!mounted) return;
+      setState(() {
+        _posts = List<RedditPost>.from(_posts)..[index] = p;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
     }
   }
 
-  Future<void> _toggleSaveInList(
-    List<RedditPost> posts,
-    int index,
-    void Function(List<RedditPost>) updateList,
-  ) async {
-    final p = posts[index];
+  Future<void> _toggleSavePost(int index) async {
+    final p = _posts[index];
     final nextSaved = !p.saved;
-    final updated = List<RedditPost>.from(posts)
-      ..[index] = p.copyWith(saved: nextSaved);
-    setState(() => updateList(updated));
+    setState(() {
+      _posts = List<RedditPost>.from(_posts)
+        ..[index] = p.copyWith(saved: nextSaved);
+    });
     try {
       await widget.appState.api.setSaved(
         fullname: p.fullname,
@@ -374,41 +460,215 @@ class _ProfileScreenState extends State<ProfileScreen> {
         onRefreshSession: widget.appState.refreshActiveSession,
       );
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('$e')));
-      }
+      if (!mounted) return;
+      setState(() {
+        _posts = List<RedditPost>.from(_posts)..[index] = p;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
     }
   }
 
-  Widget _buildPostsList(
-    List<RedditPost> posts,
-    String emptyMessage,
-    void Function(List<RedditPost>) updateList,
-  ) {
-    if (_loading && posts.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
+  Future<void> _hidePost(RedditPost post) async {
+    setState(() {
+      _posts = _posts.where((x) => x.id != post.id).toList();
+    });
+    await widget.appState.markPostHidden(post);
+  }
+
+  Future<void> _voteComment(int index, int dir) async {
+    final c = _comments[index];
+    final current = c.likes == true ? 1 : (c.likes == false ? -1 : 0);
+    final next = current == dir ? 0 : dir;
+    setState(() {
+      _comments = List<RedditComment>.from(_comments)
+        ..[index] = c.copyWith(
+          likes: next == 1 ? true : (next == -1 ? false : null),
+          clearLikes: next == 0,
+          score: c.score + (next - current),
+        );
+    });
+    try {
+      await widget.appState.api.vote(
+        fullname: c.fullname,
+        dir: next,
+        config: widget.appState.spoofConfig,
+        session: widget.appState.activeSession,
+        onRefreshSession: widget.appState.refreshActiveSession,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _comments = List<RedditComment>.from(_comments)..[index] = c;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
     }
-    if (posts.isEmpty) {
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: widget.appState,
+      builder: (context, _) {
+        final palette = widget.appState.palette;
+        return Scaffold(
+          appBar: AppBar(title: Text(widget.title)),
+          body: _buildBody(palette),
+        );
+      },
+    );
+  }
+
+  Widget _buildBody(dynamic palette) {
+    if (widget.kind == _AccountSectionKind.recent) {
+      final recent = widget.appState.recentlyReadPosts;
+      if (recent.isEmpty) {
+        return Center(
+          child: Text(
+            'No recently read posts yet.',
+            style: TextStyle(color: palette.mutedText),
+          ),
+        );
+      }
+      return ListView.separated(
+        addAutomaticKeepAlives: false,
+        itemCount: recent.length,
+        separatorBuilder: (_, _) => Divider(
+          height: 0.5,
+          thickness: 0.5,
+          color: palette.separator.withValues(alpha: 0.55),
+        ),
+        itemBuilder: (_, i) {
+          final item = recent[i];
+          return ListTile(
+            title: Text(
+              (item['title'] as String?) ?? 'Post',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5),
+            ),
+            subtitle: Text(
+              'r/${item['subreddit'] ?? ''} • u/${item['author'] ?? ''}',
+              style: TextStyle(color: palette.mutedText, fontSize: 12),
+            ),
+            trailing: const Icon(Icons.chevron_right_rounded, size: 18),
+            onTap: () {
+              final permalink = (item['permalink'] as String?) ?? '';
+              if (permalink.isEmpty) return;
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => PostDetailScreen(
+                    appState: widget.appState,
+                    permalink: permalink,
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      );
+    }
+
+    if (_loading && _posts.isEmpty && _comments.isEmpty) {
+      return AthenaFeedSkeleton(palette: palette, count: 4);
+    }
+
+    if (_error != null && _posts.isEmpty && _comments.isEmpty) {
       return Center(
-        child: Text(
-          emptyMessage,
-          style: TextStyle(color: widget.appState.palette.mutedText),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(_error!, textAlign: TextAlign.center),
+              const SizedBox(height: 12),
+              FilledButton(onPressed: _load, child: const Text('Retry')),
+            ],
+          ),
         ),
       );
     }
-    return RefreshIndicator(
-      onRefresh: _loadProfile,
-      child: ListView.builder(
-        cacheExtent: 1200,
-        padding: EdgeInsets.only(
-          top: 4,
-          bottom: widget.appState.liquidGlassNav ? 96 : 24,
+
+    if (widget.kind == _AccountSectionKind.comments) {
+      if (_comments.isEmpty) {
+        return Center(
+          child: Text(
+            'No comments found.',
+            style: TextStyle(color: palette.mutedText),
+          ),
+        );
+      }
+      return RefreshIndicator(
+        onRefresh: _load,
+        child: ListView.separated(
+          addAutomaticKeepAlives: false,
+          cacheExtent: 550,
+          itemCount: _comments.length,
+          separatorBuilder: (_, _) => const Divider(height: 1),
+          itemBuilder: (_, i) {
+            final c = _comments[i];
+            final parentLink = c.parentPostPermalink;
+            return CommentTile(
+              key: ValueKey(c.id),
+              comment: c,
+              appState: widget.appState,
+              collapsed: false,
+              hiddenChildCount: 0,
+              showContextHeader: true,
+              onToggleCollapse: () {},
+              onOpenParentPost: parentLink != null
+                  ? () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => PostDetailScreen(
+                            appState: widget.appState,
+                            permalink: parentLink,
+                          ),
+                        ),
+                      )
+                  : null,
+              onUpvote: () => _voteComment(i, 1),
+              onDownvote: () => _voteComment(i, -1),
+              onReply: () {
+                if (parentLink != null) {
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => PostDetailScreen(
+                        appState: widget.appState,
+                        permalink: parentLink,
+                      ),
+                    ),
+                  );
+                }
+              },
+            );
+          },
         ),
-        itemCount: posts.length,
+      );
+    }
+
+    if (_posts.isEmpty) {
+      return Center(
+        child: Text(
+          'Nothing here yet.',
+          style: TextStyle(color: palette.mutedText),
+        ),
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: ListView.separated(
+        addAutomaticKeepAlives: false,
+        cacheExtent: 550,
+        itemCount: _posts.length,
+        separatorBuilder: (_, _) => Divider(
+          height: 0.5,
+          thickness: 0.5,
+          color: palette.separator.withValues(alpha: 0.55),
+        ),
         itemBuilder: (_, i) {
-          final p = posts[i];
+          final p = _posts[i];
           return PostCard(
+            key: ValueKey(p.id),
             post: p,
             appState: widget.appState,
             onTap: () => Navigator.of(context).push(
@@ -429,147 +689,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 ),
               ),
             ),
-            onUpvote: () => _votePostInList(posts, i, 1, updateList),
-            onDownvote: () => _votePostInList(posts, i, -1, updateList),
-            onSave: () => _toggleSaveInList(posts, i, updateList),
-            onHide: () async {
-              setState(() => updateList(
-                  posts.where((item) => item.id != p.id).toList()));
-              await widget.appState.markPostHidden(p);
-            },
+            onUpvote: () => _votePost(i, 1),
+            onDownvote: () => _votePost(i, -1),
+            onSave: () => _toggleSavePost(i),
+            onHide: () => _hidePost(p),
           );
         },
       ),
     );
   }
-
-  Widget _buildCommentsList() {
-    if (_loading && _comments.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    if (_comments.isEmpty) {
-      return Center(
-        child: Text(
-          'No comments yet',
-          style: TextStyle(color: widget.appState.palette.mutedText),
-        ),
-      );
-    }
-    return ListView.separated(
-      padding: EdgeInsets.only(
-        bottom: widget.appState.liquidGlassNav ? 96 : 24,
-      ),
-      itemCount: _comments.length,
-      separatorBuilder: (_, _) => const Divider(height: 1),
-      itemBuilder: (_, i) {
-        final comment = _comments[i];
-        final permalink = comment.parentPostPermalink;
-        return CommentTile(
-          comment: comment,
-          appState: widget.appState,
-          collapsed: false,
-          hiddenChildCount: 0,
-          showContextHeader: true,
-          onOpenParentPost: permalink != null
-              ? () => Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => PostDetailScreen(
-                        appState: widget.appState,
-                        permalink: permalink,
-                      ),
-                    ),
-                  )
-              : null,
-          onToggleCollapse: () {},
-          onUpvote: () {},
-          onDownvote: () {},
-          onReply: () {},
-        );
-      },
-    );
-  }
-
-  Widget _buildRecentlyReadList(dynamic palette) {
-    final recents = widget.appState.recentlyReadPosts;
-    if (recents.isEmpty) {
-      return Center(
-        child: Text(
-          'Posts you read will appear here',
-          style: TextStyle(color: palette.mutedText),
-        ),
-      );
-    }
-    return ListView.separated(
-      padding: EdgeInsets.only(
-        bottom: widget.appState.liquidGlassNav ? 96 : 24,
-      ),
-      itemCount: recents.length,
-      separatorBuilder: (_, _) => const Divider(height: 1),
-      itemBuilder: (_, i) {
-        final item = recents[i];
-        return ListTile(
-          title: Text(
-            (item['title'] as String?) ?? '',
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontWeight: FontWeight.w600),
-          ),
-          subtitle: Text(
-            'r/${item['subreddit'] ?? ''} • u/${item['author'] ?? ''}',
-            style: TextStyle(color: palette.mutedText, fontSize: 12.5),
-          ),
-          trailing: const Icon(Icons.chevron_right_rounded),
-          onTap: () => Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => PostDetailScreen(
-                appState: widget.appState,
-                permalink: (item['permalink'] as String?) ?? '',
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _PinnedMyProfileTabBarDelegate extends SliverPersistentHeaderDelegate {
-  final TabBar tabBar;
-  final Color color;
-  final Color dividerColor;
-
-  _PinnedMyProfileTabBarDelegate({
-    required this.tabBar,
-    required this.color,
-    required this.dividerColor,
-  });
-
-  @override
-  double get minExtent => tabBar.preferredSize.height + 1;
-
-  @override
-  double get maxExtent => tabBar.preferredSize.height + 1;
-
-  @override
-  Widget build(
-    BuildContext context,
-    double shrinkOffset,
-    bool overlapsContent,
-  ) {
-    return Material(
-      color: color,
-      child: Column(
-        children: [
-          tabBar,
-          Divider(height: 1, thickness: 0.7, color: dividerColor),
-        ],
-      ),
-    );
-  }
-
-  @override
-  bool shouldRebuild(covariant _PinnedMyProfileTabBarDelegate oldDelegate) =>
-      oldDelegate.tabBar != tabBar ||
-      oldDelegate.color != color ||
-      oldDelegate.dividerColor != dividerColor;
 }

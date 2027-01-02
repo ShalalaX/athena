@@ -10,6 +10,7 @@ import '../utils/link_router.dart';
 import '../widgets/archive_link_sheet.dart';
 import '../widgets/athena_resilient_image.dart';
 import '../widgets/comment_tile.dart';
+import '../widgets/ios_grouped_section.dart';
 import '../widgets/reddit_markdown_view.dart';
 import '../widgets/sort_sheet.dart';
 import 'media_viewer_screen.dart';
@@ -704,25 +705,31 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final palette = widget.appState.palette;
-    final cleanToolbar = widget.appState.morphe.cleanCommentsToolbar;
-    final flat = _flatComments;
-    final p = _post;
-    final bottomInset = MediaQuery.paddingOf(context).bottom;
+    return ListenableBuilder(
+      listenable: widget.appState,
+      builder: (context, _) {
+        final palette = widget.appState.palette;
+        final cleanToolbar = widget.appState.morphe.cleanCommentsToolbar;
+        final flat = _flatComments;
+        final p = _post;
+        final bottomInset = MediaQuery.paddingOf(context).bottom;
 
-    return Scaffold(
+        return Scaffold(
       appBar: AppBar(
         automaticallyImplyLeading: !widget.embeddedInSplitView,
+        centerTitle: true,
         title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              p != null ? 'r/${p.subreddit}' : 'Thread',
-              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+              p != null ? '${p.numComments} Comments' : 'Comments',
+              style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700),
             ),
             Text(
-              'Sorted by ${_commentSort.toUpperCase()}',
-              style: TextStyle(fontSize: 11.5, color: palette.mutedText),
+              p != null
+                  ? 'r/${p.subreddit} • ${_commentSort.toUpperCase()}'
+                  : 'Sorted by ${_commentSort.toUpperCase()}',
+              style: TextStyle(fontSize: 11, color: palette.mutedText),
             ),
           ],
         ),
@@ -743,13 +750,13 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
           ),
           IconButton(
             tooltip: 'Sort comments',
-            icon: const Icon(Icons.sort_rounded),
+            icon: Icon(iconForRedditSort(_commentSort), size: 22),
             onPressed: _openCommentSortPicker,
           ),
           if (p != null)
             IconButton(
               tooltip: 'Post options & Author profile',
-              icon: const Icon(Icons.more_vert_rounded),
+              icon: const Icon(Icons.more_horiz_rounded),
               onPressed: () => _openPostOverflowMenu(p),
             ),
         ],
@@ -876,6 +883,8 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
           ),
         ],
       ),
+        );
+      },
     );
   }
 

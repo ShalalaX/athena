@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../models/reddit_models.dart';
 import '../services/app_state.dart';
+import '../widgets/ios_grouped_section.dart';
 import '../widgets/post_card.dart';
 import '../widgets/sort_sheet.dart';
 import 'feed_screen.dart';
@@ -234,12 +235,13 @@ class _SearchScreenState extends State<SearchScreen> {
 
     return Scaffold(
       appBar: AppBar(
+        centerTitle: true,
         title: const Text('Search'),
         actions: [
           if (_hasSearched && _resultMode == 0)
             TextButton.icon(
               onPressed: _openSearchSortPicker,
-              icon: const Icon(Icons.sort_rounded, size: 18),
+              icon: Icon(iconForRedditSort(_searchSort), size: 18),
               label: Text(
                 formatSortSubtitle(
                   sort: _searchSort,
@@ -266,6 +268,7 @@ class _SearchScreenState extends State<SearchScreen> {
               decoration: InputDecoration(
                 hintText: 'Search posts, r/subreddit, or u/username...',
                 prefixIcon: const Icon(Icons.search_rounded),
+                isDense: true,
                 suffixIcon: _queryCtrl.text.isNotEmpty
                     ? IconButton(
                         icon: const Icon(Icons.clear_rounded),
@@ -281,20 +284,15 @@ class _SearchScreenState extends State<SearchScreen> {
           ),
           if (_hasSearched)
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: SegmentedButton<int>(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: IosSegmentedControl<int>(
+                palette: palette,
+                selected: _resultMode,
                 segments: [
-                  ButtonSegment(
-                    value: 0,
-                    label: Text('Posts (${_postResults.length})'),
-                  ),
-                  ButtonSegment(
-                    value: 1,
-                    label: Text('Subreddits (${_subResults.length})'),
-                  ),
+                  (value: 0, label: 'Posts (${_postResults.length})'),
+                  (value: 1, label: 'Subreddits (${_subResults.length})'),
                 ],
-                selected: {_resultMode},
-                onSelectionChanged: (s) => setState(() => _resultMode = s.first),
+                onChanged: (next) => setState(() => _resultMode = next),
               ),
             ),
           Expanded(

@@ -7,32 +7,38 @@ import 'package:http/io_client.dart';
 ///
 /// Enforces explicit socket `connectionTimeout` and short `idleTimeout` so
 /// Android Doze / Wi-Fi↔Cellular transitions never leave half-open sockets
-/// hanging for ~127s, and supports instant pool recycling via [reset] when the
-/// app resumes from background.
+/// hanging for ~127s, and supports graceful pool recycling via [reset] when
+/// the app resumes from background without aborting in-flight downloads.
 class AthenaHttpClient extends http.BaseClient {
+  HttpClient _rawHttp;
   IOClient _inner;
   bool _closed = false;
 
-  AthenaHttpClient() : _inner = _createIoClient();
+  AthenaHttpClient._(this._rawHttp, this._inner);
 
-  static IOClient _createIoClient() {
-    final io = HttpClient()
+  factory AthenaHttpClient() {
+    final raw = _createRawHttp();
+    return AthenaHttpClient._(raw, IOClient(raw));
+  }
+
+  static HttpClient _createRawHttp() {
+    return HttpClient()
       ..connectionTimeout = const Duration(seconds: 10)
       ..idleTimeout = const Duration(seconds: 10)
       ..maxConnectionsPerHost = 6
       ..autoUncompress = true;
-    return IOClient(io);
   }
 
-  /// Closes the underlying socket pool and swaps in a fresh [IOClient].
-  /// Called on Android `AppLifecycleState.resumed` after >10s backgrounded
-  /// so dead NAT/Doze keep-alive sockets are never reused.
+  /// Gracefully closes idle sockets (`force: false`, preserving in-flight
+  /// downloads/uploads) and swaps in a fresh [HttpClient] + [IOClient].
   void reset() {
     if (_closed) return;
-    final old = _inner;
-    _inner = _createIoClient();
+    final oldRaw = _rawHttp;
+    final nextRaw = _createRawHttp();
+    _rawHttp = nextRaw;
+    _inner = IOClient(nextRaw);
     try {
-      old.close();
+      oldRaw.close(force: false);
     } catch (_) {}
   }
 
@@ -49,7 +55,7 @@ class AthenaHttpClient extends http.BaseClient {
     if (_closed) return;
     _closed = true;
     try {
-      _inner.close();
+      _rawHttp.close(force: true);
     } catch (_) {}
     super.close();
   }
