@@ -244,6 +244,12 @@ news.example##.paywall-box
         find.text('org.quantumbadger.redreader/1.25.1'),
         findsAtLeastNWidgets(1),
       );
+      await tester.drag(find.byType(ListView), const Offset(0, -400));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('How to register with RedReader (4 steps)'),
+        findsOneWidget,
+      );
     });
 
     testWidgets('MorpheTweaksScreen renders categories and patch bundle badge',

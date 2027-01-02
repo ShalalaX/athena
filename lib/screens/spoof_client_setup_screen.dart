@@ -38,6 +38,9 @@ class _SpoofClientSetupScreenState extends State<SpoofClientSetupScreen> {
     _clientIdCtrl = TextEditingController(text: cfg.clientId);
     _redirectUriCtrl = TextEditingController(text: cfg.redirectUri);
     _userAgentCtrl = TextEditingController(text: cfg.userAgent);
+    // Show the step-by-step RedReader OAuth guide expanded by default on first
+    // welcome/login, and neatly collapsible when opened from Settings later.
+    _showGuide = !widget.isStandaloneSettings;
   }
 
   @override
@@ -366,32 +369,7 @@ class _SpoofClientSetupScreenState extends State<SpoofClientSetupScreen> {
               ),
             ),
             const SizedBox(height: 14),
-            Card(
-              child: ExpansionTile(
-                initiallyExpanded: _showGuide,
-                onExpansionChanged: (v) => setState(() => _showGuide = v),
-                leading: Icon(Icons.help_outline_rounded, color: palette.accent),
-                title: const Text(
-                  'How to get a RedReader OAuth Client ID',
-                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
-                ),
-                childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                children: [
-                  Text(
-                    '1. Install RedReader from the Play Store or F-Droid and log into your Reddit account.\n'
-                    '2. Reddit emails you: "You\'ve authorized a new app in your Reddit account".\n'
-                    '3. Copy the 22-character App ID from that email and paste it above.\n'
-                    '4. Keep Redirect URI as redreader://rr_oauth_redir and User-Agent as org.quantumbadger.redreader/1.25.1 (no trailing spaces or slashes).\n'
-                    '5. Tap Sign In — Athena intercepts the callback inside its Morphe-patched login WebView and stores your refreshable OAuth token.',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: palette.mutedText,
-                      height: 1.5,
-                    ),
-                  ),
-                ],
-              ),
-            ),
+            _buildRedReaderGuideCard(palette),
             if (!widget.isStandaloneSettings) ...[
               const SizedBox(height: 16),
               Center(
@@ -409,6 +387,117 @@ class _SpoofClientSetupScreenState extends State<SpoofClientSetupScreen> {
             ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildRedReaderGuideCard(dynamic palette) {
+    Widget stepRow(String number, String title, String body) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 22,
+              height: 22,
+              margin: const EdgeInsets.only(top: 1),
+              decoration: BoxDecoration(
+                color: palette.accent.withValues(alpha: 0.18),
+                shape: BoxShape.circle,
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                number,
+                style: TextStyle(
+                  color: palette.accent,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: RichText(
+                text: TextSpan(
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: palette.mutedText,
+                    height: 1.45,
+                  ),
+                  children: [
+                    TextSpan(
+                      text: '$title ',
+                      style: TextStyle(
+                        color: palette.text,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    TextSpan(text: body),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Card(
+      child: ExpansionTile(
+        initiallyExpanded: _showGuide,
+        onExpansionChanged: (v) => setState(() => _showGuide = v),
+        leading: Icon(Icons.menu_book_rounded, color: palette.accent),
+        title: const Text(
+          'How to register with RedReader (4 steps)',
+          style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+        ),
+        subtitle: Text(
+          'Same Spoof Client flow as patched Boost — no APK patching needed',
+          style: TextStyle(fontSize: 12, color: palette.mutedText),
+        ),
+        childrenPadding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+        children: [
+          stepRow(
+            '1',
+            'Install & sign in to RedReader:',
+            'Download RedReader from the Play Store or F-Droid and log into your Reddit account.',
+          ),
+          stepRow(
+            '2',
+            'Copy your 22-character App ID:',
+            'Open the email from Reddit titled "You\'ve authorized a new app in your Reddit account" and copy the App ID string.',
+          ),
+          stepRow(
+            '3',
+            'Paste below with RedReader defaults:',
+            'Paste the App ID into OAuth Client ID. Keep Redirect URI as redreader://rr_oauth_redir and User-Agent as org.quantumbadger.redreader/1.25.1 (no trailing spaces or slashes).',
+          ),
+          stepRow(
+            '4',
+            'Sign in & finish:',
+            'Tap Sign In with Reddit below and approve access. You can uninstall RedReader afterward — just do not revoke the app in Reddit\'s account settings.',
+          ),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: palette.accent.withValues(alpha: 0.10),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: palette.accent.withValues(alpha: 0.30),
+              ),
+            ),
+            child: Text(
+              'Tip: Do not mix a RedReader App ID with a Boost redirect URI (or vice versa) — the Client ID, Redirect URI, and User-Agent must match the same client.',
+              style: TextStyle(
+                fontSize: 12,
+                color: palette.text,
+                height: 1.4,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
