@@ -37,7 +37,7 @@ class UpdateCheckerService {
   UpdateCheckerService._();
 
   /// Must stay in sync with `pubspec.yaml` version.
-  static const String currentVersion = '2.2.0';
+  static const String currentVersion = '2.3.0';
   static const String repoOwner = 'ShalalaX';
   static const String repoName = 'athena';
   static const String latestReleaseApiUrl =

@@ -562,11 +562,18 @@ class _PostCardState extends State<PostCard> {
         },
       );
     } else if (inlineVideoUrl != null && !shouldBlur) {
+      final audioStream = (p.isVideo &&
+              p.hlsUrl != null &&
+              p.hlsUrl!.startsWith('http') &&
+              p.hlsUrl != inlineVideoUrl)
+          ? p.hlsUrl
+          : null;
       mediaContent = GestureDetector(
         onTap: _openMediaOrLink,
         child: InlineFeedVideoPlayer(
           appState: widget.appState,
           videoUrl: inlineVideoUrl,
+          audioVideoUrl: audioStream,
           posterCandidates: candidates,
           enableWaybackFallback: enableWayback,
           onTapOpenFullscreen: _openMediaOrLink,
@@ -736,13 +743,14 @@ class _PostCardState extends State<PostCard> {
     if (widget.appState.inlineVideoAutoplay == InlineVideoAutoplay.off) {
       return null;
     }
-    // Prefer adaptive HLS or MP4 variant so Reddit videos and GIFs play with
-    // hardware acceleration instead of laggy CPU-decoded 20MB animated GIFs.
+    // Prefer constant-resolution progressive MP4 for muted inline feed previews
+    // (avoids ExoPlayer HLS adaptive bitrate switching jitter in short loops!).
+    // Unmuting inline automatically switches to muxed HLS (`audioVideoUrl`).
     if (p.isVideo) {
-      if (p.hlsUrl != null && p.hlsUrl!.startsWith('http')) return p.hlsUrl;
       if (p.videoUrl != null && p.videoUrl!.startsWith('http')) {
         return p.videoUrl;
       }
+      if (p.hlsUrl != null && p.hlsUrl!.startsWith('http')) return p.hlsUrl;
     }
     if (p.mp4PreviewUrl != null && p.mp4PreviewUrl!.startsWith('http')) {
       return p.mp4PreviewUrl;

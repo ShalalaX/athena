@@ -8,15 +8,17 @@ import '../services/morphe_platform_channel.dart';
 import 'athena_resilient_image.dart';
 
 /// Global single-decoder coordinator ensuring at most ONE inline feed video
-/// holds an Android MediaCodec hardware decoder at any time, and guaranteeing
-/// ZERO decoders remain alive while the app is backgrounded, off-tab, or
-/// scrolled off-screen.
+/// holds an Android MediaCodec hardware decoder at any time, using
+/// viewport-center selection + hysteresis so adjacent video cards never
+/// ping-pong or jitter while scrolling, and guaranteeing ZERO decoders remain
+/// alive while backgrounded, off-tab, or scrolled off-screen.
 class InlineVideoCoordinator {
   static _InlineFeedVideoPlayerState? _active;
   static final Set<_InlineFeedVideoPlayerState> _registered = {};
   static bool _isAppBackgrounded = false;
   static bool _isFeedTabActive = true;
   static Timer? _resumeSettleTimer;
+  static Timer? _arbitrateTimer;
 
   static bool get canStartPlayback => !_isAppBackgrounded && _isFeedTabActive;
 
@@ -44,16 +46,73 @@ class InlineVideoCoordinator {
     }
   }
 
+  /// Schedules a single debounced arbitration pass across all mounted video
+  /// cards so multiple cards never race to claim the single hardware decoder.
+  static void requestArbitration({int delayMs = 200}) {
+    _arbitrateTimer?.cancel();
+    if (!canStartPlayback) return;
+    _arbitrateTimer = Timer(Duration(milliseconds: delayMs), _selectBestVisible);
+  }
+
+  static void _selectBestVisible() {
+    if (!canStartPlayback) return;
+
+    // 1. Release active player if unmounted, off-route, or scrolled mostly away.
+    final active = _active;
+    if (active != null) {
+      final activeMetrics = active._visibilityMetrics();
+      if (!active.mounted || activeMetrics.ratio < 0.25) {
+        active._releaseDecoder();
+      }
+    }
+
+    // 2. Score all mounted visible candidates by distance to viewport center.
+    _InlineFeedVideoPlayerState? best;
+    var bestRatio = 0.0;
+    var bestCenterDist = double.infinity;
+
+    for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
+      if (!state.mounted) continue;
+      if (state.widget.appState.inlineVideoAutoplay ==
+          InlineVideoAutoplay.off) {
+        continue;
+      }
+      final m = state._visibilityMetrics();
+      if (m.ratio < 0.45) continue;
+      if (m.centerDist < bestCenterDist) {
+        best = state;
+        bestRatio = m.ratio;
+        bestCenterDist = m.centerDist;
+      }
+    }
+
+    if (best == null) return;
+
+    // 3. Hysteresis: if the current active video is still solidly visible
+    // (>= 45%), keep playing it smoothly unless the new candidate is clearly
+    // much closer to the vertical center (>= 160px closer and >= 65% visible).
+    final current = _active;
+    if (current != null && current != best && current.mounted) {
+      final curMetrics = current._visibilityMetrics();
+      if (curMetrics.ratio >= 0.45) {
+        final clearlyBetter =
+            bestRatio >= 0.65 && (curMetrics.centerDist - bestCenterDist) > 160;
+        if (!clearlyBetter) return;
+      }
+    }
+
+    if (best != current || (!best._initialized && !best._starting)) {
+      best._maybeStartInlineVideo();
+    }
+  }
+
   /// Called on AppLifecycleState.inactive / hidden / paused.
-  /// Immediately releases any active MediaCodec hardware decoder and cancels
-  /// all pending visibility checks so Android never stalls on resume.
   static void pauseForBackground() {
     _isAppBackgrounded = true;
     _resumeSettleTimer?.cancel();
     _resumeSettleTimer = null;
-    for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
-      state._cancelTimers();
-    }
+    _arbitrateTimer?.cancel();
+    _arbitrateTimer = null;
     releaseAll();
   }
 
@@ -64,9 +123,7 @@ class InlineVideoCoordinator {
     _resumeSettleTimer?.cancel();
     _resumeSettleTimer = Timer(const Duration(milliseconds: 280), () {
       if (!canStartPlayback) return;
-      for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
-        state._scheduleVisibilityCheck(delayMs: 120);
-      }
+      requestArbitration(delayMs: 120);
     });
   }
 
@@ -76,23 +133,19 @@ class InlineVideoCoordinator {
     if (_isFeedTabActive == active) return;
     _isFeedTabActive = active;
     if (!active) {
-      for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
-        state._cancelTimers();
-      }
+      _arbitrateTimer?.cancel();
+      _arbitrateTimer = null;
       releaseAll();
     } else if (!_isAppBackgrounded) {
-      for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
-        state._scheduleVisibilityCheck(delayMs: 180);
-      }
+      requestArbitration(delayMs: 180);
     }
   }
 
   /// Releases any playing inline video immediately (e.g. when opening the
   /// fullscreen MediaViewerScreen, PostDetailScreen, or InAppBrowserScreen).
   static void releaseAll() {
-    for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
-      state._cancelTimers();
-    }
+    _arbitrateTimer?.cancel();
+    _arbitrateTimer = null;
     _active?._releaseDecoder();
     _active = null;
   }
@@ -100,36 +153,27 @@ class InlineVideoCoordinator {
   /// Called when a nested Navigator pops back to the feed route.
   static void notifyRouteReturned() {
     if (!canStartPlayback) return;
-    for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
-      state._scheduleVisibilityCheck(delayMs: 220);
-    }
+    requestArbitration(delayMs: 220);
   }
 
-  /// Called by scroll settle notifications to re-evaluate visible videos
-  /// without per-card background polling timers.
+  /// Called by scroll settle notifications to evaluate the best centered video.
   static void notifyScrollIdle() {
     if (!canStartPlayback) return;
-    final active = _active;
-    if (active != null && (!active.mounted || !active._isOnScreen())) {
-      active._releaseDecoder();
-    }
-    for (final state in List<_InlineFeedVideoPlayerState>.of(_registered)) {
-      if (state.mounted && state._isOnScreen()) {
-        state._maybeStartInlineVideo();
-        break;
-      }
-    }
+    _selectBestVisible();
   }
 }
 
-/// Smooth, single-decoder in-feed auto-muted video/GIF preview player:
-/// - Zero background polling timers (driven by initial mount + scroll settle).
-/// - Releases decoders immediately on scroll-off, tab switch, route push, and
-///   app backgrounding to prevent Android MediaCodec surface deadlocks.
-/// - Renders the static cached thumbnail immediately with zero layout shift.
+/// Jitter-free, single-decoder in-feed auto-muted video/GIF preview player:
+/// - Plays constant-resolution progressive MP4 while muted to avoid HLS ABR
+///   resolution-switch stutter, and seamlessly switches to [audioVideoUrl]
+///   (muxed HLS) when the user taps Unmute.
+/// - Keeps the cached poster underneath and smoothly fades the video in once
+///   the first frame is rendered (zero black flash or pop).
+/// - Zero per-frame Dart rebuilds during playback.
 class InlineFeedVideoPlayer extends StatefulWidget {
   final AppState appState;
   final String videoUrl;
+  final String? audioVideoUrl;
   final List<String> posterCandidates;
   final bool enableWaybackFallback;
   final VoidCallback onTapOpenFullscreen;
@@ -138,6 +182,7 @@ class InlineFeedVideoPlayer extends StatefulWidget {
     super.key,
     required this.appState,
     required this.videoUrl,
+    this.audioVideoUrl,
     required this.posterCandidates,
     this.enableWaybackFallback = false,
     required this.onTapOpenFullscreen,
@@ -153,10 +198,13 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
 
   VideoPlayerController? _controller;
   ScrollPosition? _scrollPosition;
-  Timer? _debounceTimer;
+  Timer? _firstFrameFallbackTimer;
+  VoidCallback? _firstFrameListener;
   bool _initialized = false;
+  bool _firstFrameReady = false;
   bool _starting = false;
   bool _muted = true;
+  bool _usingAudioStream = false;
   bool _autoplayAllowed = false;
   int _initEpoch = 0;
 
@@ -164,7 +212,7 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
   void initState() {
     super.initState();
     InlineVideoCoordinator._register(this);
-    _scheduleVisibilityCheck();
+    InlineVideoCoordinator.requestArbitration(delayMs: 240);
   }
 
   @override
@@ -183,7 +231,7 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.videoUrl != widget.videoUrl) {
       _releaseDecoder();
-      _scheduleVisibilityCheck();
+      InlineVideoCoordinator.requestArbitration(delayMs: 220);
     }
   }
 
@@ -191,82 +239,72 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
   void dispose() {
     _scrollPosition?.isScrollingNotifier.removeListener(_onScrollingChanged);
     _scrollPosition = null;
-    _cancelTimers();
     InlineVideoCoordinator._unregister(this);
     _releaseDecoder(notifyUi: false);
     super.dispose();
-  }
-
-  void _cancelTimers() {
-    _debounceTimer?.cancel();
-    _debounceTimer = null;
   }
 
   void _onScrollingChanged() {
     if (!mounted) return;
     final scrolling = _scrollPosition?.isScrollingNotifier.value ?? false;
     if (scrolling) {
-      // Cancel pending start while user is actively flinging
-      _cancelTimers();
-      // If currently playing and scrolled off-screen, release immediately
-      if ((_initialized || _starting) && !_isOnScreen()) {
+      // Only release while flinging once scrolled well out of view (< 20%)
+      if ((_initialized || _starting) && _visibilityMetrics().ratio < 0.20) {
         _releaseDecoder();
       }
       return;
     }
-    // Scroll just settled: release if off-screen, or start if visible
-    if ((_initialized || _starting) && !_isOnScreen()) {
-      _releaseDecoder();
-    } else if (!_initialized && !_starting) {
-      _scheduleVisibilityCheck(delayMs: 160);
-    }
+    InlineVideoCoordinator.requestArbitration(delayMs: 140);
   }
 
   bool _isRouteCurrent() => ModalRoute.of(context)?.isCurrent ?? true;
 
-  void _scheduleVisibilityCheck({int delayMs = 260}) {
-    _cancelTimers();
-    if (!mounted || !InlineVideoCoordinator.canStartPlayback) return;
-    if (!_isRouteCurrent()) return;
-    if (widget.appState.inlineVideoAutoplay == InlineVideoAutoplay.off) return;
-    _debounceTimer = Timer(Duration(milliseconds: delayMs), () {
-      if (!mounted ||
-          !InlineVideoCoordinator.canStartPlayback ||
-          !_isRouteCurrent()) {
-        return;
-      }
-      if (_isOnScreen()) {
-        _maybeStartInlineVideo();
-      }
-    });
-  }
-
-  bool _isOnScreen() {
-    if (!mounted || !_isRouteCurrent()) return false;
+  ({double ratio, double centerDist}) _visibilityMetrics() {
+    if (!mounted || !_isRouteCurrent()) {
+      return (ratio: 0.0, centerDist: double.infinity);
+    }
     final renderObj = context.findRenderObject();
-    if (renderObj is! RenderBox || !renderObj.hasSize || !renderObj.attached) {
-      return false;
+    if (renderObj is! RenderBox ||
+        !renderObj.hasSize ||
+        !renderObj.attached ||
+        renderObj.size.height <= 0) {
+      return (ratio: 0.0, centerDist: double.infinity);
     }
     final topLeft = renderObj.localToGlobal(Offset.zero);
-    final bottomRight = renderObj.localToGlobal(
-      Offset(renderObj.size.width, renderObj.size.height),
-    );
+    final bottomY = topLeft.dy + renderObj.size.height;
     final screenH = MediaQuery.sizeOf(context).height;
     final visibleTop = topLeft.dy.clamp(0.0, screenH);
-    final visibleBottom = bottomRight.dy.clamp(0.0, screenH);
-    final visibleHeight = visibleBottom - visibleTop;
-    return visibleHeight >= renderObj.size.height * 0.45;
+    final visibleBottom = bottomY.clamp(0.0, screenH);
+    final visibleHeight = (visibleBottom - visibleTop).clamp(0.0, screenH);
+    final ratio = visibleHeight / renderObj.size.height;
+    final cardCenterY = topLeft.dy + renderObj.size.height * 0.5;
+    final viewportCenterY = screenH * 0.48;
+    return (
+      ratio: ratio,
+      centerDist: (cardCenterY - viewportCenterY).abs(),
+    );
+  }
+
+  void _detachFirstFrameWatcher(VideoPlayerController? c) {
+    _firstFrameFallbackTimer?.cancel();
+    _firstFrameFallbackTimer = null;
+    if (c != null && _firstFrameListener != null) {
+      c.removeListener(_firstFrameListener!);
+    }
+    _firstFrameListener = null;
   }
 
   void _releaseDecoder({bool notifyUi = true}) {
     _initEpoch++;
     InlineVideoCoordinator._release(this);
     final c = _controller;
+    _detachFirstFrameWatcher(c);
     _controller = null;
     _initialized = false;
+    _firstFrameReady = false;
     _starting = false;
+    _usingAudioStream = false;
     if (c != null) {
-      // Best-effort pause before dispose to quiet ExoPlayer surface callbacks
       unawaited(c.pause().catchError((_) {}));
       unawaited(c.dispose().catchError((_) {}));
     }
@@ -288,35 +326,56 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
     return wifi;
   }
 
-  Future<void> _maybeStartInlineVideo() async {
-    if (_initialized || _starting || !mounted) return;
+  Future<void> _maybeStartInlineVideo({
+    bool preferAudioStream = false,
+    Duration? seekTo,
+  }) async {
+    if (!preferAudioStream && (_initialized || _starting)) return;
+    if (!mounted) return;
     if (!InlineVideoCoordinator.canStartPlayback || !_isRouteCurrent()) return;
     final mode = widget.appState.inlineVideoAutoplay;
-    if (mode == InlineVideoAutoplay.off) return;
+    if (!preferAudioStream && mode == InlineVideoAutoplay.off) return;
 
-    // Claim `_starting` BEFORE awaiting Wi-Fi check so overlapping triggers
-    // can never spin up two concurrent VideoPlayerControllers.
     final epoch = ++_initEpoch;
     _starting = true;
 
-    final allowed =
-        mode == InlineVideoAutoplay.always || await _checkWifiCached();
-    if (!allowed ||
-        !mounted ||
-        epoch != _initEpoch ||
-        !InlineVideoCoordinator.canStartPlayback ||
-        !_isOnScreen()) {
-      _starting = false;
-      return;
+    if (!preferAudioStream) {
+      final allowed =
+          mode == InlineVideoAutoplay.always || await _checkWifiCached();
+      if (!allowed ||
+          !mounted ||
+          epoch != _initEpoch ||
+          !InlineVideoCoordinator.canStartPlayback ||
+          _visibilityMetrics().ratio < 0.35) {
+        _starting = false;
+        return;
+      }
+      setState(() => _autoplayAllowed = true);
     }
 
-    setState(() => _autoplayAllowed = true);
     InlineVideoCoordinator._claim(this);
+
+    final streamUrl = (preferAudioStream &&
+            widget.audioVideoUrl != null &&
+            widget.audioVideoUrl!.startsWith('http'))
+        ? widget.audioVideoUrl!
+        : widget.videoUrl;
+
+    // Tear down any previous controller before opening the new stream
+    final oldCtrl = _controller;
+    if (oldCtrl != null) {
+      _detachFirstFrameWatcher(oldCtrl);
+      _controller = null;
+      _initialized = false;
+      _firstFrameReady = false;
+      unawaited(oldCtrl.pause().catchError((_) {}));
+      unawaited(oldCtrl.dispose().catchError((_) {}));
+    }
 
     VideoPlayerController? ctrl;
     try {
       ctrl = VideoPlayerController.networkUrl(
-        Uri.parse(widget.videoUrl),
+        Uri.parse(streamUrl),
         httpHeaders: {
           'User-Agent': widget.appState.spoofConfig.userAgent,
         },
@@ -328,7 +387,7 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
           epoch != _initEpoch ||
           _controller != ctrl ||
           !InlineVideoCoordinator.canStartPlayback ||
-          !_isOnScreen()) {
+          _visibilityMetrics().ratio < 0.25) {
         if (_controller == ctrl) {
           _releaseDecoder(notifyUi: mounted);
         } else {
@@ -337,7 +396,10 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
         return;
       }
       await ctrl.setLooping(true);
-      await ctrl.setVolume(0.0);
+      await ctrl.setVolume(_muted ? 0.0 : 1.0);
+      if (seekTo != null && seekTo > Duration.zero) {
+        await ctrl.seekTo(seekTo);
+      }
       await ctrl.play();
       if (!mounted || epoch != _initEpoch || _controller != ctrl) {
         if (_controller == ctrl) {
@@ -347,6 +409,29 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
         }
         return;
       }
+
+      _usingAudioStream = streamUrl == widget.audioVideoUrl;
+
+      // One-shot first-frame watcher so we reveal the VideoPlayer only after
+      // the first frame has actually painted (zero black flash) and NEVER
+      // trigger per-frame setState rebuilds afterward.
+      void markReady() {
+        if (!mounted || epoch != _initEpoch || _firstFrameReady) return;
+        _detachFirstFrameWatcher(ctrl);
+        setState(() => _firstFrameReady = true);
+      }
+
+      _firstFrameListener = () {
+        if (ctrl != null &&
+            ctrl.value.isInitialized &&
+            ctrl.value.position > Duration.zero) {
+          markReady();
+        }
+      };
+      ctrl.addListener(_firstFrameListener!);
+      _firstFrameFallbackTimer =
+          Timer(const Duration(milliseconds: 140), markReady);
+
       setState(() {
         _initialized = true;
         _starting = false;
@@ -366,90 +451,113 @@ class _InlineFeedVideoPlayerState extends State<InlineFeedVideoPlayer> {
   void _toggleMute() {
     final ctrl = _controller;
     if (ctrl == null || !_initialized) return;
-    setState(() => _muted = !_muted);
-    ctrl.setVolume(_muted ? 0.0 : 1.0);
+    final nextMuted = !_muted;
+    setState(() => _muted = nextMuted);
+    // If unmuting a video that started on progressive video-only MP4, switch
+    // seamlessly to the muxed HLS audio stream at the current timestamp.
+    if (!nextMuted &&
+        !_usingAudioStream &&
+        widget.audioVideoUrl != null &&
+        widget.audioVideoUrl != widget.videoUrl) {
+      final pos = ctrl.value.position;
+      unawaited(
+        _maybeStartInlineVideo(preferAudioStream: true, seekTo: pos),
+      );
+      return;
+    }
+    ctrl.setVolume(nextMuted ? 0.0 : 1.0);
   }
 
   @override
   Widget build(BuildContext context) {
     final ctrl = _controller;
-    final showVideo = _initialized && ctrl != null && ctrl.value.isInitialized;
+    final hasVideo = _initialized && ctrl != null && ctrl.value.isInitialized;
+    final showVideo = hasVideo && _firstFrameReady;
 
-    return RepaintBoundary(
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (showVideo)
-            FittedBox(
-              fit: BoxFit.cover,
-              clipBehavior: Clip.hardEdge,
-              child: SizedBox(
-                width: ctrl.value.size.width > 0 ? ctrl.value.size.width : 640,
-                height:
-                    ctrl.value.size.height > 0 ? ctrl.value.size.height : 360,
-                child: VideoPlayer(ctrl),
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // Poster stays mounted underneath so start/loop/release transitions
+        // never flash black or cause frame pop.
+        AthenaResilientImage(
+          appState: widget.appState,
+          candidateUrls: widget.posterCandidates,
+          enableWaybackFallback: widget.enableWaybackFallback,
+          memCacheWidth: 960,
+          memCacheHeight: 1440,
+          fit: BoxFit.cover,
+        ),
+
+        if (hasVideo)
+          AnimatedOpacity(
+            opacity: showVideo ? 1.0 : 0.0,
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOut,
+            child: RepaintBoundary(
+              child: SizedBox.expand(
+                child: FittedBox(
+                  fit: BoxFit.cover,
+                  clipBehavior: Clip.hardEdge,
+                  child: SizedBox(
+                    width:
+                        ctrl.value.size.width > 0 ? ctrl.value.size.width : 640,
+                    height: ctrl.value.size.height > 0
+                        ? ctrl.value.size.height
+                        : 360,
+                    child: VideoPlayer(ctrl),
+                  ),
+                ),
               ),
-            )
-          else
-            AthenaResilientImage(
-              appState: widget.appState,
-              candidateUrls: widget.posterCandidates,
-              enableWaybackFallback: widget.enableWaybackFallback,
-              memCacheWidth: 960,
-              memCacheHeight: 1440,
-              fit: BoxFit.cover,
             ),
+          ),
 
-          if (!showVideo)
-            Center(
+        if (!showVideo)
+          Center(
+            child: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: const BoxDecoration(
+                color: Colors.black54,
+                shape: BoxShape.circle,
+              ),
+              child: (_autoplayAllowed && _starting)
+                  ? const SizedBox(
+                      width: 26,
+                      height: 26,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.4,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(
+                      Icons.play_arrow_rounded,
+                      color: Colors.white,
+                      size: 36,
+                    ),
+            ),
+          ),
+
+        if (hasVideo)
+          Positioned(
+            right: 10,
+            bottom: 10,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _toggleMute,
               child: Container(
-                padding: const EdgeInsets.all(10),
-                decoration: const BoxDecoration(
-                  color: Colors.black54,
+                padding: const EdgeInsets.all(7),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.68),
                   shape: BoxShape.circle,
                 ),
-                child: (_autoplayAllowed && _starting)
-                    ? const SizedBox(
-                        width: 26,
-                        height: 26,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2.4,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Icon(
-                        Icons.play_arrow_rounded,
-                        color: Colors.white,
-                        size: 36,
-                      ),
-              ),
-            ),
-
-          if (showVideo)
-            Positioned(
-              right: 10,
-              bottom: 10,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: _toggleMute,
-                child: Container(
-                  padding: const EdgeInsets.all(7),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.68),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(
-                    _muted
-                        ? Icons.volume_off_rounded
-                        : Icons.volume_up_rounded,
-                    color: Colors.white,
-                    size: 18,
-                  ),
+                child: Icon(
+                  _muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                  color: Colors.white,
+                  size: 18,
                 ),
               ),
             ),
-        ],
-      ),
+          ),
+      ],
     );
   }
 }

@@ -1058,14 +1058,12 @@ Widget _buildCustomJsonSection(dynamic palette) {
                   ),
                   if (bio != null && bio.trim().isNotEmpty) ...[
                     const SizedBox(height: 10),
-                    Text(
-                      bio.trim(),
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
+                    SelectableText(
+                      RedditPost.unescapeHtml(bio.trim()),
                       style: TextStyle(
                         color: palette.mutedText,
-                        fontSize: 13,
-                        height: 1.35,
+                        fontSize: 13.5,
+                        height: 1.4,
                       ),
                     ),
                   ],

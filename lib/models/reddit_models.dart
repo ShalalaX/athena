@@ -770,6 +770,7 @@ class RedditComment {
   final String author;
   final String body;
   final int score;
+  final bool scoreHidden;
   final DateTime createdUtc;
   final int depth;
   final bool isSubmitter;
@@ -794,6 +795,7 @@ class RedditComment {
     required this.author,
     required this.body,
     required this.score,
+    this.scoreHidden = false,
     required this.createdUtc,
     required this.depth,
     this.isSubmitter = false,
@@ -849,6 +851,7 @@ class RedditComment {
     String? author,
     String? body,
     int? score,
+    bool? scoreHidden,
     bool? likes,
     bool clearLikes = false,
     bool? saved,
@@ -866,6 +869,7 @@ class RedditComment {
       author: author ?? this.author,
       body: body ?? this.body,
       score: score ?? this.score,
+      scoreHidden: scoreHidden ?? this.scoreHidden,
       createdUtc: createdUtc,
       depth: depth,
       isSubmitter: isSubmitter,
@@ -924,7 +928,10 @@ class RedditComment {
           fullname: (d['name'] as String?) ?? 't1_$id',
           author: (d['author'] as String?) ?? '[deleted]',
           body: _unescape((d['body'] as String?) ?? ''),
-          score: (d['score'] as num?)?.toInt() ?? 0,
+          score: (d['score'] as num?)?.toInt() ??
+              (d['ups'] as num?)?.toInt() ??
+              0,
+          scoreHidden: (d['score_hidden'] as bool?) ?? false,
           createdUtc: DateTime.fromMillisecondsSinceEpoch(
             (createdSeconds * 1000).round(),
             isUtc: true,

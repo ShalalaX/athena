@@ -45,6 +45,13 @@ class CommentTile extends StatelessWidget {
     this.onOpenUrl,
   });
 
+  String _formatScore(int score) {
+    final abs = score.abs();
+    if (abs >= 100000) return '${(score / 1000).round()}k';
+    if (abs >= 1000) return '${(score / 1000).toStringAsFixed(1)}k';
+    return '$score';
+  }
+
   String _relativeTime(DateTime utc) {
     final diff = DateTime.now().toUtc().difference(utc);
     if (diff.inMinutes < 1) return 'now';
@@ -420,12 +427,21 @@ class CommentTile extends StatelessWidget {
                 _miniBadge('ARCHIVED', const Color(0xFF6B7CFF), Colors.white),
               if (comment.authorFlairText != null) _buildAuthorFlair(palette),
               Text(
-                '${comment.score} pts',
+                comment.scoreHidden
+                    ? 'score hidden'
+                    : '${_formatScore(comment.score)} pts',
                 style: TextStyle(
-                  color: comment.likes == true ? upvoteColor : palette.mutedText,
+                  color: comment.likes == true
+                      ? upvoteColor
+                      : (comment.likes == false
+                          ? palette.downvote
+                          : palette.mutedText),
                   fontSize: 12,
+                  fontStyle: comment.scoreHidden
+                      ? FontStyle.italic
+                      : FontStyle.normal,
                   fontWeight:
-                      comment.likes == true ? FontWeight.w700 : FontWeight.w500,
+                      (comment.likes != null) ? FontWeight.w700 : FontWeight.w500,
                 ),
               ),
               GestureDetector(

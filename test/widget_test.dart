@@ -21,6 +21,7 @@ import 'package:athena/services/ublock_engine.dart';
 import 'package:athena/services/update_checker_service.dart';
 import 'package:athena/theme/athena_themes.dart';
 import 'package:athena/widgets/athena_resilient_image.dart';
+import 'package:athena/widgets/comment_tile.dart';
 import 'package:athena/widgets/ios_grouped_section.dart';
 import 'package:athena/widgets/reddit_markdown_view.dart';
 import 'package:athena/widgets/sort_sheet.dart';
@@ -1457,6 +1458,80 @@ paths:
       await tester.pumpAndSettle();
 
       expect(appState.skippedUpdateVersion, '2.3.0');
+    });
+
+    testWidgets('CommentTile shows "score hidden" when score_hidden is true and formats large scores', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final appState = AppState();
+      await appState.init();
+
+      final parsed = RedditComment.parseTree({
+        'data': {
+          'children': [
+            {
+              'kind': 't1',
+              'data': {
+                'id': 'c_hidden',
+                'author': 'alice',
+                'body': 'Hidden score comment',
+                'score': 1,
+                'score_hidden': true,
+                'created_utc': 1700000000,
+              },
+            },
+            {
+              'kind': 't1',
+              'data': {
+                'id': 'c_popular',
+                'author': 'bob',
+                'body': 'High score comment',
+                'score': 2450,
+                'score_hidden': false,
+                'created_utc': 1700000000,
+              },
+            },
+          ],
+        },
+      });
+
+      expect(parsed[0].scoreHidden, isTrue);
+      expect(parsed[1].scoreHidden, isFalse);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: appState.palette.toThemeData(),
+          home: Scaffold(
+            body: Column(
+              children: [
+                CommentTile(
+                  comment: parsed[0],
+                  appState: appState,
+                  collapsed: false,
+                  hiddenChildCount: 0,
+                  onToggleCollapse: () {},
+                  onUpvote: () {},
+                  onDownvote: () {},
+                  onReply: () {},
+                ),
+                CommentTile(
+                  comment: parsed[1],
+                  appState: appState,
+                  collapsed: false,
+                  hiddenChildCount: 0,
+                  onToggleCollapse: () {},
+                  onUpvote: () {},
+                  onDownvote: () {},
+                  onReply: () {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('score hidden'), findsOneWidget);
+      expect(find.text('1 pts'), findsNothing);
+      expect(find.text('2.5k pts'), findsOneWidget);
     });
   });
 }
