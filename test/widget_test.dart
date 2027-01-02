@@ -18,11 +18,13 @@ import 'package:athena/services/reddit_api_service.dart';
 import 'package:athena/services/reddit_auth_service.dart';
 import 'package:athena/services/subreddit_search_ranker.dart';
 import 'package:athena/services/ublock_engine.dart';
+import 'package:athena/services/update_checker_service.dart';
 import 'package:athena/theme/athena_themes.dart';
 import 'package:athena/widgets/athena_resilient_image.dart';
 import 'package:athena/widgets/ios_grouped_section.dart';
 import 'package:athena/widgets/reddit_markdown_view.dart';
 import 'package:athena/widgets/sort_sheet.dart';
+import 'package:athena/widgets/update_dialog.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1335,6 +1337,126 @@ paths:
       expect(auto.length, 1);
       expect(auto.first.name, 'FlutterDev');
       expect(seenUris.last.queryParameters['query'], 'flutt');
+    });
+
+    test('UpdateCheckerService compares semver, validates trusted URLs, and parses GitHub releases', () async {
+      expect(UpdateCheckerService.isNewerVersion('v2.3.0', '2.2.0'), isTrue);
+      expect(UpdateCheckerService.isNewerVersion('v2.10.0', '2.2.0'), isTrue);
+      expect(UpdateCheckerService.isNewerVersion('v2.2.1', '2.2.0'), isTrue);
+      expect(UpdateCheckerService.isNewerVersion('v2.2.0', '2.2.0'), isFalse);
+      expect(UpdateCheckerService.isNewerVersion('v2.1.9', '2.2.0'), isFalse);
+      expect(
+        UpdateCheckerService.isNewerVersion('2.2.0', '2.2.0-beta.1'),
+        isTrue,
+      );
+
+      expect(
+        UpdateCheckerService.isTrustedReleaseUrl(
+          'https://github.com/ShalalaX/athena/releases/download/v2.3.0/athena-v2.3.0.apk',
+        ),
+        isTrue,
+      );
+      expect(
+        UpdateCheckerService.isTrustedReleaseUrl('https://athena.shalala.io/apk'),
+        isTrue,
+      );
+      expect(
+        UpdateCheckerService.isTrustedReleaseUrl('http://github.com/evil.apk'),
+        isFalse,
+      );
+      expect(
+        UpdateCheckerService.isTrustedReleaseUrl('https://evil.example/a.apk'),
+        isFalse,
+      );
+
+      final mockClient = MockClient((req) async {
+        expect(req.url.toString(), UpdateCheckerService.latestReleaseApiUrl);
+        return http.Response(
+          jsonEncode({
+            'tag_name': 'v2.3.0',
+            'name': 'Athena v2.3.0',
+            'body': '- Faster feed scrolling\n- Bug fixes',
+            'html_url': 'https://github.com/ShalalaX/athena/releases/tag/v2.3.0',
+            'draft': false,
+            'assets': [
+              {
+                'name': 'athena-v2.3.0.apk',
+                'size': 64487424,
+                'browser_download_url':
+                    'https://github.com/ShalalaX/athena/releases/download/v2.3.0/athena-v2.3.0.apk',
+              },
+            ],
+          }),
+          200,
+        );
+      });
+
+      final found = await UpdateCheckerService.checkForUpdate(
+        client: mockClient,
+        installedVersion: '2.2.0',
+      );
+      expect(found, isNotNull);
+      expect(found!.tagName, 'v2.3.0');
+      expect(found.version, '2.3.0');
+      expect(found.formattedSize, '61.5 MB');
+      expect(
+        found.apkDownloadUrl,
+        'https://github.com/ShalalaX/athena/releases/download/v2.3.0/athena-v2.3.0.apk',
+      );
+
+      // Already on 2.3.0 -> returns null
+      final upToDate = await UpdateCheckerService.checkForUpdate(
+        client: mockClient,
+        installedVersion: '2.3.0',
+      );
+      expect(upToDate, isNull);
+    });
+
+    testWidgets('showAthenaUpdateDialog renders release notes and Skip persists skippedUpdateVersion', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final appState = AppState();
+      await appState.init();
+
+      const release = AthenaReleaseInfo(
+        tagName: 'v2.3.0',
+        version: '2.3.0',
+        title: 'Athena v2.3.0',
+        releaseNotes: 'Brand new update notes',
+        htmlUrl: 'https://github.com/ShalalaX/athena/releases/tag/v2.3.0',
+        apkDownloadUrl:
+            'https://github.com/ShalalaX/athena/releases/download/v2.3.0/athena-v2.3.0.apk',
+        apkSizeBytes: 64487424,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: appState.palette.toThemeData(),
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: ElevatedButton(
+                onPressed: () => showAthenaUpdateDialog(
+                  context: ctx,
+                  appState: appState,
+                  release: release,
+                ),
+                child: const Text('Prompt'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Prompt'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Update Available'), findsOneWidget);
+      expect(find.text('Brand new update notes'), findsOneWidget);
+      expect(find.text('Update Now'), findsOneWidget);
+
+      await tester.tap(find.text('Skip'));
+      await tester.pumpAndSettle();
+
+      expect(appState.skippedUpdateVersion, '2.3.0');
     });
   });
 }

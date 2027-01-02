@@ -4,8 +4,10 @@ import 'package:flutter/services.dart';
 import '../services/app_state.dart';
 import '../services/custom_json_endpoint_service.dart';
 import '../services/openapi_discovery_service.dart';
+import '../services/update_checker_service.dart';
 import '../theme/athena_themes.dart';
 import '../widgets/ios_grouped_section.dart';
+import '../widgets/update_dialog.dart';
 import 'morphe_tweaks_screen.dart';
 import 'spoof_client_setup_screen.dart';
 
@@ -38,6 +40,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _customDetectUrlCtrl;
   bool _detectingOpenApi = false;
   String? _detectOpenApiError;
+  bool _checkingUpdates = false;
+
+  Future<void> _checkForUpdatesManually() async {
+    if (_checkingUpdates) return;
+    setState(() => _checkingUpdates = true);
+    try {
+      final release = await UpdateCheckerService.checkForUpdate(
+        client: widget.appState.httpClient,
+        throwOnError: true,
+      );
+      await widget.appState.markUpdateCheckedNow();
+      if (!mounted) return;
+      widget.appState.setAvailableUpdate(release);
+      setState(() => _checkingUpdates = false);
+      if (release != null) {
+        await showAthenaUpdateDialog(
+          context: context,
+          appState: widget.appState,
+          release: release,
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'You\'re up to date (Athena v${UpdateCheckerService.currentVersion}).',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _checkingUpdates = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not check for updates: $e')),
+      );
+    }
+  }
 
   @override
   void initState() {
@@ -1230,12 +1269,69 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ],
 
                 // --- BACKUP & ABOUT ---
-                if (_matches('Backup Export About Athena version')) ...[
+                if (_matches('Backup Export About Athena version Update Updates GitHub Check')) ...[
                   const SizedBox(height: 16),
                   _sectionLabel('Backup & About'),
                   Card(
                     child: Column(
                       children: [
+                        ListTile(
+                          leading: const IosIconBadge(
+                            icon: Icons.system_update_rounded,
+                            color: Color(0xFF34C759),
+                          ),
+                          title: const Text('Check for Updates'),
+                          subtitle: Text(
+                            state.availableUpdate != null
+                                ? 'Update available: ${state.availableUpdate!.tagName} (tap to update)'
+                                : 'Installed: v${UpdateCheckerService.currentVersion} • Checks GitHub releases',
+                          ),
+                          trailing: _checkingUpdates
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : state.availableUpdate != null
+                                  ? Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 3,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: palette.accent
+                                            .withValues(alpha: 0.18),
+                                        borderRadius:
+                                            BorderRadius.circular(999),
+                                      ),
+                                      child: Text(
+                                        state.availableUpdate!.tagName,
+                                        style: TextStyle(
+                                          color: palette.accent,
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    )
+                                  : const Icon(Icons.chevron_right_rounded),
+                          onTap: _checkForUpdatesManually,
+                        ),
+                        const Divider(indent: 56),
+                        SwitchListTile(
+                          secondary: const IosIconBadge(
+                            icon: Icons.notifications_active_outlined,
+                            color: Color(0xFF0A84FF),
+                          ),
+                          title: const Text('Automatically check for updates'),
+                          subtitle: const Text(
+                            'Prompts when a newer Athena release is published on GitHub',
+                          ),
+                          value: state.autoCheckUpdates,
+                          onChanged: state.setAutoCheckUpdates,
+                        ),
+                        const Divider(indent: 56),
                         ListTile(
                           leading: Icon(Icons.backup_outlined,
                               color: _iconColor()),
@@ -1270,7 +1366,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             style: TextStyle(fontWeight: FontWeight.w700),
                           ),
                           subtitle: const Text(
-                            'v2.1.0 • Spoof Client OAuth • uBlock Shield Browser • Wayback & Native Removal Scanner • 48 Morphe Tweaks',
+                            'v${UpdateCheckerService.currentVersion} • Spoof Client OAuth • uBlock Shield Browser • Wayback & Native Removal Scanner • 48 Morphe Tweaks',
                           ),
                         ),
                         const Divider(indent: 56),

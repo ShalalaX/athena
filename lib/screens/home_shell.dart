@@ -6,8 +6,10 @@ import 'package:flutter/services.dart';
 
 import '../services/app_state.dart';
 import '../services/morphe_platform_channel.dart';
+import '../services/update_checker_service.dart';
 import '../utils/link_router.dart';
 import '../widgets/inline_feed_video_player.dart';
+import '../widgets/update_dialog.dart';
 import 'feed_screen.dart';
 import 'inbox_screen.dart';
 import 'profile_screen.dart';
@@ -41,6 +43,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   double _scrollDeltaAccum = 0;
   bool _isAppResumed = true;
   DateTime? _backgroundedAt;
+  Timer? _updateCheckTimer;
 
   // Lazy tab slots — only tab 0 (Posts) mounts on cold start.
   final List<Widget?> _tabPages = List<Widget?>.filled(5, null);
@@ -58,10 +61,34 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         _handleIncomingDeepLink(uri);
       }
     });
+
+    if (widget.appState.shouldRunAutoUpdateCheck) {
+      _updateCheckTimer =
+          Timer(const Duration(seconds: 3), _checkForAppUpdate);
+    }
+  }
+
+  Future<void> _checkForAppUpdate() async {
+    if (!mounted) return;
+    final release = await UpdateCheckerService.checkForUpdate(
+      client: widget.appState.httpClient,
+    );
+    await widget.appState.markUpdateCheckedNow();
+    if (!mounted) return;
+    widget.appState.setAvailableUpdate(release);
+    if (release != null &&
+        release.version != widget.appState.skippedUpdateVersion) {
+      await showAthenaUpdateDialog(
+        context: context,
+        appState: widget.appState,
+        release: release,
+      );
+    }
   }
 
   @override
   void dispose() {
+    _updateCheckTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     MorphePlatformChannel.setDeepLinkHandler(null);
     InlineVideoCoordinator.releaseAll();

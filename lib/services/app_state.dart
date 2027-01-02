@@ -17,6 +17,7 @@ import 'morphe_platform_channel.dart';
 import 'openapi_discovery_service.dart';
 import 'reddit_api_service.dart';
 import 'ublock_engine.dart';
+import 'update_checker_service.dart';
 
 enum SwipeAction {
   upvote('Upvote', Icons.arrow_upward_rounded, Color(0xFFFF6B35)),
@@ -79,6 +80,9 @@ class AppState extends ChangeNotifier {
   static const String _keyCollapsePinned = 'athena_collapse_pinned';
   static const String _keyVoteArrowsAccent = 'athena_vote_arrows_accent';
   static const String _keyHideUsername = 'athena_hide_username';
+  static const String _keyAutoCheckUpdates = 'athena_auto_check_updates';
+  static const String _keySkippedUpdateVersion = 'athena_skipped_update_version';
+  static const String _keyLastUpdateCheckMs = 'athena_last_update_check_ms';
   static const String _keyFavorites = 'athena_favorite_subreddits';
   static const String _keyCustomMultis = 'athena_custom_multireddits';
   static const String _keyRecentSubreddits = 'athena_recent_subreddits';
@@ -158,6 +162,10 @@ class AppState extends ChangeNotifier {
   bool _collapsePinnedComments = true;
   bool _voteArrowsUseAccent = false;
   bool _hideUsername = false;
+  bool _autoCheckUpdates = true;
+  String _skippedUpdateVersion = '';
+  int _lastUpdateCheckMs = 0;
+  AthenaReleaseInfo? _availableUpdate;
 
   // Browser + uBlock Shield (In-App Browser is the DEFAULT!)
   bool _useInAppBrowser = true;
@@ -301,6 +309,15 @@ class AppState extends ChangeNotifier {
   bool get collapsePinnedComments => _collapsePinnedComments;
   bool get voteArrowsUseAccent => _voteArrowsUseAccent;
   bool get hideUsername => _hideUsername;
+  bool get autoCheckUpdates => _autoCheckUpdates;
+  String get skippedUpdateVersion => _skippedUpdateVersion;
+  AthenaReleaseInfo? get availableUpdate => _availableUpdate;
+  bool get shouldRunAutoUpdateCheck {
+    if (!_autoCheckUpdates) return false;
+    final elapsedMs =
+        DateTime.now().millisecondsSinceEpoch - _lastUpdateCheckMs;
+    return elapsedMs >= const Duration(hours: 6).inMilliseconds;
+  }
 
   bool get useInAppBrowser => _useInAppBrowser;
   bool get ublockEnabled => _ublockEnabled;
@@ -397,6 +414,10 @@ class AppState extends ChangeNotifier {
     _collapsePinnedComments = _prefs!.getBool(_keyCollapsePinned) ?? true;
     _voteArrowsUseAccent = _prefs!.getBool(_keyVoteArrowsAccent) ?? false;
     _hideUsername = _prefs!.getBool(_keyHideUsername) ?? false;
+    _autoCheckUpdates = _prefs!.getBool(_keyAutoCheckUpdates) ?? true;
+    _skippedUpdateVersion =
+        _prefs!.getString(_keySkippedUpdateVersion) ?? '';
+    _lastUpdateCheckMs = _prefs!.getInt(_keyLastUpdateCheckMs) ?? 0;
 
     _customApiEnabled = _prefs!.getBool(_keyCustomApiEnabled) ?? false;
     _customApiBaseUrl = _prefs!.getString(_keyCustomApiBaseUrl) ?? '';
@@ -922,6 +943,28 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setAutoCheckUpdates(bool value) async {
+    _autoCheckUpdates = value;
+    await _prefs?.setBool(_keyAutoCheckUpdates, value);
+    notifyListeners();
+  }
+
+  Future<void> setSkippedUpdateVersion(String version) async {
+    _skippedUpdateVersion = UpdateCheckerService.normalizeVersion(version);
+    await _prefs?.setString(_keySkippedUpdateVersion, _skippedUpdateVersion);
+    notifyListeners();
+  }
+
+  Future<void> markUpdateCheckedNow() async {
+    _lastUpdateCheckMs = DateTime.now().millisecondsSinceEpoch;
+    await _prefs?.setInt(_keyLastUpdateCheckMs, _lastUpdateCheckMs);
+  }
+
+  void setAvailableUpdate(AthenaReleaseInfo? release) {
+    _availableUpdate = release;
+    notifyListeners();
+  }
+
   Future<void> addCustomMultireddit({
     required String name,
     required List<String> subreddits,
@@ -1283,6 +1326,7 @@ class AppState extends ChangeNotifier {
       'compactPosts': _compactPosts,
       'boldPostTitles': _boldPostTitles,
       'hideUsername': _hideUsername,
+      'autoCheckUpdates': _autoCheckUpdates,
       'useInAppBrowser': _useInAppBrowser,
       'ublock': {
         'enabled': _ublockEnabled,
